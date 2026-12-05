@@ -6,7 +6,7 @@
 
 ## Ownership
 
-- Root package files such as `app.py`, `client.py`, `config.py`, `connection.py`, `session.py`, `gateway.py`, `protocol.py`, `event_handlers.py`, `chat_commands.py`, `goal_commands.py`, `browser_commands.py`, `computer_use.py`, `computer_use_backend.py`, `host_browser*.py`, `remote_files.py`, `remote_exec.py`, `model_*.py`, `project_*.py`, `profile_commands.py`, `permissions_commands.py`, `self_update.py`, `text_utils.py`, `textual_compat.py`, and `media_refs.py` are owned here.
+- Root package files such as `app.py`, `client.py`, `config.py`, `connection.py`, `session.py`, `gateway.py`, `protocol.py`, `event_handlers.py`, `chat_commands.py`, `goal_commands.py`, `browser_commands.py`, `computer_use.py`, `computer_use_backend.py`, `host_browser*.py`, `remote_files.py`, `remote_exec.py`, `model_*.py`, `project_*.py`, `profile_commands.py`, `profile_options.py`, `acp.py`, `permissions_commands.py`, `self_update.py`, `text_utils.py`, `textual_compat.py`, and `media_refs.py` are owned here.
 - `headless/` is owned here and must remain importable without Textual.
 - UI widgets, screens, and TCSS are owned by child docs in `widgets/`, `screens/`, and `styles/`.
 - `assets/` is currently empty; keep it root-package owned until it becomes a durable asset boundary.
@@ -26,6 +26,8 @@
 - Refresh the active chat tab metadata after context completion so server-side automatic chat renames become visible in the TUI.
 - Completed TUI runs show a muted elapsed-time line immediately above the final response; the goal bar uses the same hour-aware duration format.
 - Active TUI and headless runs emit one terminal-native ready-for-input notification by default. `A0_TERMINAL_NOTIFY=0` disables it; non-TTY and browser output stay silent, headless writes only to terminal stderr after final output settles, and ACP/gateway stdout contracts remain untouched.
+- `profile_options.py` holds the Textual-free agent profile parsing shared by the TUI, `a0 gateway`, and ACP; the gateway and ACP must not import `profile_commands.py`, which loads Textual screens.
+- `a0 acp` exposes session state through ACP session config options: `mode` (category `mode`, mirrored in legacy `modes`) and `agent_profile` from Core's profile list. `_meta["a0.agent_profile"]` on `session/new` selects the initial profile; unknown option ids or profiles return `invalid_params`.
 - Launcher-tag headless mode is a strict one-shot/new-chat/JSONL contract. It creates the requested agent profile, accepts only bounded validated existing Agent Zero upload references, does not remember the chat, emits no raw context events, suppresses terminal notifications, and advertises local file, exec, Browser, and Computer Use capabilities as disabled so the existing Launcher gateway remains the only Host access provider. Its first-line `<!--a0-tag:v1;mode=replace|action-->` marker is stripped into one bounded `tag_result`; malformed or empty results use overlay-safe invalid metadata.
 - `/clear` and F5 clear the visible conversation without resetting the current context; keep the initial Core greeting and Agent Zero banner visible.
 - Every chat switch resets the pending intro before history replay or live messages arrive, so newly created chats and revisited tabs each render their Agent Zero banner once.
