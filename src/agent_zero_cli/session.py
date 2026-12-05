@@ -23,6 +23,7 @@ from agent_zero_cli.protocol import (
 )
 from agent_zero_cli.remote_exec import RemoteExecManager
 from agent_zero_cli.remote_files import RemoteFileUtility
+from agent_zero_cli.remote_process import ProcessRelay
 
 _REMOTE_TREE_KEEPALIVE_SECONDS = 60.0
 # Module alias kept for tests that patch the bounded retry ramp per session.
@@ -160,6 +161,7 @@ class ConnectorSession:
             enabled=self.remote_exec_enabled,
             allow_writes=self.remote_file_write_enabled,
         )
+        self.processes = ProcessRelay(cwd=self.remote_files.scan_root)
         self.client: A0Client | None = None
         self.capabilities: dict[str, Any] = {}
         self.connector_features: set[str] = set()
@@ -519,6 +521,7 @@ class ConnectorSession:
         self._stop_remote_tree_publisher()
         with contextlib.suppress(Exception):
             await self.remote_exec.close()
+        await self.processes.close()
         if self.host_browser is not None:
             with contextlib.suppress(Exception):
                 await self.host_browser.close()
@@ -547,6 +550,7 @@ class ConnectorSession:
         self._emergency_disconnected = False
         with contextlib.suppress(Exception):
             await self.remote_exec.close()
+        await self.processes.close()
         if self.host_browser is not None:
             with contextlib.suppress(Exception):
                 await self.host_browser.close()
@@ -764,6 +768,10 @@ class ConnectorSession:
                 "error": "Launcher host code execution is paused.",
                 "code": "HOST_EXEC_DISABLED",
             }
+        if data.get("runtime") == "process":
+            if not (self.remote_exec.enabled and self.remote_exec.allow_writes):
+                return {"op_id": data.get("op_id", ""), "ok": False, "error": "Host process relay is disabled."}
+            return await self.processes.handle(data)
         return await self.remote_exec.handle_exec_op(data)
 
     async def _handle_computer_use_op(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1005,9 +1013,11 @@ class ConnectorSession:
         }
 
     def _remote_exec_metadata(self) -> dict[str, Any]:
-        return {
-            "enabled": self._scope_available("code_execution") and self.remote_exec_enabled,
-        }
+        enabled = self._scope_available("code_execution") and self.remote_exec_enabled
+        metadata: dict[str, Any] = {"enabled": enabled}
+        if enabled and self.remote_file_write_enabled and self.processes.specs:
+            metadata["processes"] = self.processes.names()
+        return metadata
 
     def _start_remote_tree_publisher(self) -> None:
         self._stop_remote_tree_publisher()

@@ -73,6 +73,7 @@ async def test_thoughts_tools_and_answer_follow_the_log() -> None:
         _event(2, "tool_start", heading="icon://edit Editing main.py", action="patch", path="/work/main.py"),
         _event(2, "tool_start", text="patched", heading="icon://edit Editing main.py", action="patch", path="/work/main.py"),
         _event(3, "code_start", heading="icon://terminal pytest", code="pytest"),
+        _event(3, "code_start", text="ok", heading="pytest icon://done_all", code="pytest"),
         _event(4, "assistant_message", text="Done."),
     ]:
         await agent._handle_event(event)
@@ -85,6 +86,7 @@ async def test_thoughts_tools_and_answer_follow_the_log() -> None:
         ("tool_call_update", None),
         ("tool_call_update", "completed"),
         ("tool_call", "in_progress"),
+        ("tool_call_update", None),
         ("tool_call_update", "completed"),
         ("agent_message_chunk", "Done."),
     ]
@@ -96,6 +98,7 @@ async def test_thoughts_tools_and_answer_follow_the_log() -> None:
     )
     assert conn.updates[3].content[0].content.text == "patched"
     assert (run.kind, run.locations) == ("execute", None)
+    assert (run.title, conn.updates[6].title) == ("pytest", "pytest")
 
 
 @pytest.mark.anyio

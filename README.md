@@ -78,6 +78,11 @@ The login command accepts ephemeral `A0_USERNAME` and `A0_PASSWORD` values or
 prompts in the terminal. It never saves those credentials; after verification,
 it only reuses A0's existing protected session-cookie store for that host.
 
+When Agent Zero's ACP settings allow host code execution, stdio MCP servers
+configured in the editor run on this computer and their tools become available
+in that session's chat. Their commands and environment never leave the
+connector; Agent Zero sees only the server names.
+
 ## Update
 
 If you installed `a0` with the standard `uv tool` flow, update it in place with:

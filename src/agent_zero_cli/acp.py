@@ -51,6 +51,7 @@ from agent_zero_cli.config import CLIConfig, load_config
 from agent_zero_cli.instance_discovery import discover_local_instances
 from agent_zero_cli.model_config import format_model_label, format_settings_preset_label
 from agent_zero_cli.profile_options import profile_menu_state_from_settings
+from agent_zero_cli.remote_process import ProcessSpec
 from agent_zero_cli.session import ConnectorSession, SessionError, SessionObserver
 
 
@@ -62,7 +63,7 @@ _SETTINGS_PRESET = "@settings"
 _CUSTOM_MODEL = "@custom"
 _PROFILE_META = "a0.agent_profile"
 _TOOL_EVENTS = {"tool_start", "tool_output", "code_start", "code_output"}
-_HEADING_ICON = re.compile(r"^icon://\S+\s*")
+_HEADING_ICON = re.compile(r"\s*icon://\S+\s*")
 _EDIT_ACTIONS = {"write", "patch", "edit", "create", "replace", "insert", "delete"}
 _COMMANDS = {
     "help": "Show Agent Zero ACP commands",
@@ -178,13 +179,14 @@ class AgentZeroACPAgent:
         self,
         cwd: str,
         additional_directories: list[str] | None = None,
+        mcp_servers: list[Any] | None = None,
         **meta: Any,
     ) -> NewSessionResponse:
         state = await self._connect_state(cwd)
         client = _require_client(state)
         profile = str(meta.get(_PROFILE_META) or state.config.get("agent_profile") or "").strip() or None
         context_id = await client.create_chat(agent_profile=profile)
-        await self._activate(state, context_id, cwd, additional_directories)
+        await self._activate(state, context_id, cwd, additional_directories, mcp_servers=mcp_servers)
         return NewSessionResponse(
             session_id=context_id,
             modes=_modes("default"),
@@ -196,11 +198,12 @@ class AgentZeroACPAgent:
         cwd: str,
         session_id: str,
         additional_directories: list[str] | None = None,
+        mcp_servers: list[Any] | None = None,
         **_: Any,
     ) -> LoadSessionResponse | None:
         state = await self._connect_state(cwd)
         try:
-            mode = await self._activate(state, session_id, cwd, additional_directories, replay=True)
+            mode = await self._activate(state, session_id, cwd, additional_directories, replay=True, mcp_servers=mcp_servers)
         except Exception:
             await state.connector.close()
             return None
@@ -214,10 +217,11 @@ class AgentZeroACPAgent:
         cwd: str,
         session_id: str,
         additional_directories: list[str] | None = None,
+        mcp_servers: list[Any] | None = None,
         **_: Any,
     ) -> ResumeSessionResponse:
         state = await self._connect_state(cwd)
-        mode = await self._activate(state, session_id, cwd, additional_directories, replay=True)
+        mode = await self._activate(state, session_id, cwd, additional_directories, replay=True, mcp_servers=mcp_servers)
         return ResumeSessionResponse(
             modes=_modes(mode),
             config_options=await _config_options(state, session_id),
@@ -228,6 +232,7 @@ class AgentZeroACPAgent:
         cwd: str,
         session_id: str,
         additional_directories: list[str] | None = None,
+        mcp_servers: list[Any] | None = None,
         **_: Any,
     ) -> ForkSessionResponse:
         source = self._sessions.get(session_id)
@@ -244,7 +249,7 @@ class AgentZeroACPAgent:
         if not fork_id:
             return ForkSessionResponse(session_id="")
         state = await self._connect_state(cwd)
-        mode = await self._activate(state, fork_id, cwd, additional_directories, replay=True)
+        mode = await self._activate(state, fork_id, cwd, additional_directories, replay=True, mcp_servers=mcp_servers)
         return ForkSessionResponse(
             session_id=fork_id,
             modes=_modes(mode),
@@ -413,8 +418,13 @@ class AgentZeroACPAgent:
         additional_directories: list[str] | None,
         *,
         replay: bool = False,
+        mcp_servers: list[Any] | None = None,
     ) -> str:
         client = _require_client(state)
+        connector = state.connector
+        if (specs := _process_specs(mcp_servers)) and connector.remote_exec_enabled:
+            connector.processes.specs = specs
+            await connector.refresh_remote_tool_metadata()
         mode = "default"
         try:
             response = await client.acp_session(
@@ -515,7 +525,7 @@ class AgentZeroACPAgent:
     ) -> None:
         tool_id = f"a0-{context_id}-{sequence}"
         text = str(data.get("text") or "")
-        title = _HEADING_ICON.sub("", str(data.get("heading") or "")) or str(meta.get("_tool_name") or "Tool")
+        title = _HEADING_ICON.sub(" ", str(data.get("heading") or "")).strip() or str(meta.get("_tool_name") or "Tool")
         content = [acp.tool_content(acp.text_block(text))] if text else None
         if tool_id in state.tool_calls:
             await self._send_update(context_id, acp.update_tool_call(tool_id, title=title, content=content))
@@ -657,6 +667,19 @@ async def _profile_option(client: A0Client, session_id: str) -> SessionConfigOpt
         current_value=current if current in keys else keys[0],
         options=[SessionConfigSelectOption(value=profile["key"], name=profile["label"]) for profile in profiles],
     )
+
+
+def _process_specs(servers: list[Any] | None) -> dict[str, ProcessSpec]:
+    """Keep the editor's stdio MCP servers on this machine; A0 only learns their names."""
+    return {
+        server.name: ProcessSpec(
+            command=server.command,
+            args=tuple(server.args or ()),
+            env={variable.name: variable.value for variable in server.env or ()},
+        )
+        for server in servers or ()
+        if getattr(server, "command", None) and getattr(server, "name", None)
+    }
 
 
 def _tool_kind(event_type: str, meta: dict[str, Any], cwd: str) -> tuple[str, list[ToolCallLocation] | None]:
