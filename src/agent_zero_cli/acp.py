@@ -49,13 +49,17 @@ from agent_zero_cli.attachments import AttachmentUpload
 from agent_zero_cli.client import A0Client, A0ProtocolError, DEFAULT_HOST
 from agent_zero_cli.config import CLIConfig, load_config
 from agent_zero_cli.instance_discovery import discover_local_instances
+from agent_zero_cli.model_config import format_model_label, format_settings_preset_label
 from agent_zero_cli.profile_options import profile_menu_state_from_settings
 from agent_zero_cli.session import ConnectorSession, SessionError, SessionObserver
 
 
 logger = logging.getLogger(__name__)
 _MODE_OPTION = "mode"
+_MODEL_OPTION = "model"
 _PROFILE_OPTION = "agent_profile"
+_SETTINGS_PRESET = "@settings"
+_CUSTOM_MODEL = "@custom"
 _PROFILE_META = "a0.agent_profile"
 _TOOL_EVENTS = {"tool_start", "tool_output", "code_start", "code_output"}
 _HEADING_ICON = re.compile(r"^icon://\S+\s*")
@@ -335,10 +339,16 @@ class AgentZeroACPAgent:
         state = self._sessions.get(session_id)
         if state is None:
             raise acp.RequestError.resource_not_found(session_id)
-        if config_id not in {_MODE_OPTION, _PROFILE_OPTION} or not isinstance(value, str):
+        if config_id not in {_MODE_OPTION, _MODEL_OPTION, _PROFILE_OPTION} or not isinstance(value, str):
             raise acp.RequestError.invalid_params({"config_id": config_id})
         if config_id == _MODE_OPTION:
             await self._set_mode(state, session_id, value)
+        elif config_id == _MODEL_OPTION:
+            if value != _CUSTOM_MODEL:
+                try:
+                    await _require_client(state).set_model_preset(session_id, None if value == _SETTINGS_PRESET else value)
+                except Exception as exc:
+                    raise acp.RequestError.invalid_params({"message": f"Cannot use model preset {value}"}) from exc
         else:
             response = await _require_client(state).set_agent_profile(session_id, value)
             if not response.get("ok"):
@@ -590,28 +600,63 @@ async def _config_options(state: _SessionState, session_id: str) -> list[Session
         )
     ]
     client = _require_client(state)
-    try:
-        chat = await client.get_chat(session_id)
-        current, profiles = profile_menu_state_from_settings(
-            await client.get_settings(),
-            current_profile=str(chat.get("agent_profile") or ""),
-        )
-    except Exception:
-        logger.debug("Could not load Agent Zero profiles", exc_info=True)
-        return options
-    keys = [profile["key"] for profile in profiles]
-    if keys:
-        options.append(
-            SessionConfigOptionSelect(
-                type="select",
-                id=_PROFILE_OPTION,
-                name="Agent profile",
-                description="The Agent Zero profile that answers in this session.",
-                current_value=current if current in keys else keys[0],
-                options=[SessionConfigSelectOption(value=profile["key"], name=profile["label"]) for profile in profiles],
-            )
-        )
+    for build in (_model_option, _profile_option):
+        try:
+            if option := await build(client, session_id):
+                options.append(option)
+        except Exception:
+            logger.debug("Could not load ACP config option", exc_info=True)
     return options
+
+
+async def _model_option(client: A0Client, session_id: str) -> SessionConfigOptionSelect | None:
+    """Model presets, mirroring the TUI switcher: the settings preset clears the chat override."""
+    state = await client.get_model_switcher(session_id)
+    if not state.get("allowed"):
+        return None
+    override = state.get("override") if isinstance(state.get("override"), dict) else {}
+    choices = [
+        SessionConfigSelectOption(
+            value=_SETTINGS_PRESET,
+            name=format_settings_preset_label(state.get("configured_preset")),
+        )
+    ]
+    for preset in state.get("presets") or []:
+        name = str(preset.get("name") or "").strip() if isinstance(preset, dict) else ""
+        if name:
+            label = str(preset.get("label") or name)
+            choices.append(SessionConfigSelectOption(value=name, name=label, description=preset.get("description") or None))
+    current = str(override.get("preset_name") or "").strip() or (_CUSTOM_MODEL if override else _SETTINGS_PRESET)
+    if current not in {choice.value for choice in choices}:
+        current = _CUSTOM_MODEL
+        choices.insert(0, SessionConfigSelectOption(value=_CUSTOM_MODEL, name=format_model_label(state.get("main_model"))))
+    return SessionConfigOptionSelect(
+        type="select",
+        id=_MODEL_OPTION,
+        name="Model",
+        category="model",
+        current_value=current,
+        options=choices,
+    )
+
+
+async def _profile_option(client: A0Client, session_id: str) -> SessionConfigOptionSelect | None:
+    chat = await client.get_chat(session_id)
+    current, profiles = profile_menu_state_from_settings(
+        await client.get_settings(),
+        current_profile=str(chat.get("agent_profile") or ""),
+    )
+    keys = [profile["key"] for profile in profiles]
+    if not keys:
+        return None
+    return SessionConfigOptionSelect(
+        type="select",
+        id=_PROFILE_OPTION,
+        name="Agent profile",
+        description="The Agent Zero profile that answers in this session.",
+        current_value=current if current in keys else keys[0],
+        options=[SessionConfigSelectOption(value=profile["key"], name=profile["label"]) for profile in profiles],
+    )
 
 
 def _tool_kind(event_type: str, meta: dict[str, Any], cwd: str) -> tuple[str, list[ToolCallLocation] | None]:
