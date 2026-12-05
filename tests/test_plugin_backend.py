@@ -685,7 +685,7 @@ def _load_text_editor_remote_tool(*, file_op_handler):
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
     shared_ws_manager.ws_runtime_mod = ws_runtime_mod
-    tool_mod = _reload("plugins._a0_connector.tools.text_editor_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_text_editor")
     return shared_ws_manager, ws_runtime_mod, tool_mod
 
 
@@ -702,7 +702,7 @@ def _load_code_execution_remote_tool(
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
     shared_ws_manager.ws_runtime_mod = ws_runtime_mod
-    tool_mod = _reload("plugins._a0_connector.tools.code_execution_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_execution")
     return shared_ws_manager, ws_runtime_mod, tool_mod
 
 
@@ -712,7 +712,7 @@ def _load_computer_use_remote_tool(*, computer_use_handler):
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
     shared_ws_manager.ws_runtime_mod = ws_runtime_mod
-    tool_mod = _reload("plugins._a0_connector.tools.computer_use_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_computer_use")
     return shared_ws_manager, ws_runtime_mod, tool_mod
 
 
@@ -721,7 +721,7 @@ def _create_text_editor_remote(
     agent: _FakeRemoteAgent,
     **args,
 ):
-    return tool_mod.TextEditorRemote(agent=agent, args=args)
+    return tool_mod.HostTextEditor(agent, args)
 
 
 def _create_code_execution_remote(
@@ -729,7 +729,7 @@ def _create_code_execution_remote(
     agent: _FakeRemoteAgent,
     **args,
 ):
-    return tool_mod.CodeExecutionRemote(agent=agent, args=args)
+    return tool_mod.HostExecution(agent, args)
 
 
 def _create_computer_use_remote(
@@ -1119,7 +1119,7 @@ def test_browser_runtime_endpoint_updates_browser_plugin_config() -> None:
     assert payload["ok"] is True
     assert payload["runtime_backend"] == "host_required"
     assert payload["host_browser_profile_mode"] == "existing"
-    assert "Browser model-use settings" in payload["privacy_notice"]
+    assert "privacy_notice" not in payload
     assert saved[0][3].pop("annotation_screenshots", False) is False
     assert saved == [
         (
@@ -1130,12 +1130,9 @@ def test_browser_runtime_endpoint_updates_browser_plugin_config() -> None:
                 "extension_paths": [os.path.normpath("/tmp/ext")],
                 "default_homepage": "https://example.com",
                 "autofocus_active_page": False,
-                "browser_tab_scope": "per_context",
                 "max_open_tabs": 32,
-                "idle_timeout_minutes": 60,
                 "evaluate_timeout_seconds": 30.0,
                 "runtime_backend": "host_required",
-                "host_browser_privacy_policy": "warn",
                 "host_browser_profile_mode": "existing",
                 "host_browser_selection": "",
                 "proxy_server": "",
@@ -1159,7 +1156,6 @@ def test_browser_runtime_endpoint_defaults_missing_profile_mode() -> None:
         "default_homepage": "https://example.com",
         "autofocus_active_page": False,
         "runtime_backend": "host_required",
-        "host_browser_privacy_policy": "warn",
         "model_preset": "Research",
     }
     _reload("plugins._a0_connector.api.v1.base")
@@ -1176,6 +1172,25 @@ def test_browser_runtime_endpoint_defaults_missing_profile_mode() -> None:
     assert payload["runtime_backend"] == "host_required"
     assert payload["host_browser_profile_mode"] == "existing"
     assert payload["host_browser_selection"] == ""
+
+
+def test_browser_runtime_round_trips_explicit_endpoint() -> None:
+    _install_fake_helpers()
+    plugins_mod = sys.modules["helpers.plugins"]
+    settings = {}
+    plugins_mod.get_plugin_config = lambda *args, **kwargs: settings
+    plugins_mod.save_plugin_config = lambda *args: settings.update(args[-1])
+    _reload("plugins._a0_connector.api.v1.base")
+    mod = _reload("plugins._a0_connector.api.v1.browser_runtime")
+    handler = mod.BrowserRuntime(None, None)
+    endpoint = "ws://[::1]:9222/devtools/browser/AbCd?token=X%2FY&mode=Exact"
+
+    for request in (
+        {"action": "set", "runtime_backend": "host", "browser_selection": endpoint},
+        {"action": "get"},
+    ):
+        result = asyncio.run(handler.process(request, object()))
+        assert result["host_browser_selection"] == endpoint
 
 
 def test_capabilities_reflect_core_login_requirement() -> None:
@@ -2005,136 +2020,6 @@ def test_remote_file_structure_is_injected_as_extras_not_system_prompt() -> None
     assert "pyproject.toml" in remote_tree_prompt
 
 
-def _install_fake_extension_helper() -> None:
-    extension_mod = types.ModuleType("helpers.extension")
-
-    class Extension:
-        def __init__(self, agent=None, **kwargs) -> None:
-            self.agent = agent
-            self.kwargs = kwargs
-
-    extension_mod.Extension = Extension
-    sys.modules["helpers.extension"] = extension_mod
-    sys.modules["helpers"].extension = extension_mod
-
-
-def _load_remote_tool_stubs_extension():
-    _install_fake_extension_helper()
-    return _reload(
-        "plugins._a0_connector.extensions.python._functions._11_tools_prompt."
-        "build_prompt.end._70_include_remote_tool_stubs"
-    )
-
-
-def test_legacy_remote_tool_stubs_gate_is_noop_when_cli_capabilities_are_available() -> None:
-    _install_fake_helpers()
-    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
-    _reset_ws_runtime_state(ws_runtime_mod)
-    include_mod = _load_remote_tool_stubs_extension()
-
-    sid = "sid-all-remote-tools"
-    context_id = "ctx-all-remote-tools"
-    ws_runtime_mod.register_sid(sid)
-    ws_runtime_mod.subscribe_sid_to_context(sid, context_id)
-    ws_runtime_mod.store_sid_remote_file_metadata(
-        sid,
-        {"enabled": True, "write_enabled": True, "mode": "read_write"},
-    )
-    ws_runtime_mod.store_sid_remote_exec_metadata(sid, {"enabled": True})
-    ws_runtime_mod.store_sid_computer_use_metadata(
-        sid,
-        {
-            "supported": True,
-            "enabled": True,
-            "trust_mode": "allow",
-            "backend_id": "wayland",
-            "backend_family": "linux",
-            "features": ["inline-png-capture", "pointer-injection"],
-        },
-    )
-
-    class FakeContext:
-        id = context_id
-
-    class FakeAgent:
-        context = FakeContext()
-
-        def read_prompt(self, file: str, **kwargs) -> str:
-            raise AssertionError(f"read_prompt should not be called, got {file!r}")
-
-    data = {"result": "## available tools\nbase_tool"}
-    include_mod.IncludeRemoteToolStubs(agent=FakeAgent()).execute(data=data)
-
-    assert data["result"] == "## available tools\nbase_tool"
-
-
-def test_legacy_remote_tool_stubs_gate_is_noop_for_read_only_file_access() -> None:
-    _install_fake_helpers()
-    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
-    _reset_ws_runtime_state(ws_runtime_mod)
-    include_mod = _load_remote_tool_stubs_extension()
-
-    sid = "sid-read-only"
-    context_id = "ctx-read-only"
-    ws_runtime_mod.register_sid(sid)
-    ws_runtime_mod.subscribe_sid_to_context(sid, context_id)
-    ws_runtime_mod.store_sid_remote_file_metadata(
-        sid,
-        {"enabled": True, "write_enabled": False, "mode": "read_only"},
-    )
-    ws_runtime_mod.store_sid_remote_exec_metadata(sid, {"enabled": True})
-
-    class FakeContext:
-        id = context_id
-
-    class FakeAgent:
-        context = FakeContext()
-
-        def read_prompt(self, file: str, **kwargs) -> str:
-            raise AssertionError(f"read_prompt should not be called, got {file!r}")
-
-    data = {"result": "## available tools\nbase_tool"}
-    include_mod.IncludeRemoteToolStubs(agent=FakeAgent()).execute(data=data)
-
-    assert data["result"] == "## available tools\nbase_tool"
-
-
-def test_remote_tool_stubs_are_not_injected_without_enabled_cli_capabilities() -> None:
-    _install_fake_helpers()
-    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
-    _reset_ws_runtime_state(ws_runtime_mod)
-    include_mod = _load_remote_tool_stubs_extension()
-
-    sid = "sid-disabled"
-    context_id = "ctx-disabled"
-    ws_runtime_mod.register_sid(sid)
-    ws_runtime_mod.subscribe_sid_to_context(sid, context_id)
-    ws_runtime_mod.store_sid_remote_file_metadata(sid, {"enabled": False})
-    ws_runtime_mod.store_sid_remote_exec_metadata(sid, {"enabled": False})
-    ws_runtime_mod.store_sid_computer_use_metadata(
-        sid,
-        {
-            "supported": True,
-            "enabled": False,
-            "trust_mode": "allow",
-        },
-    )
-
-    class FakeContext:
-        id = context_id
-
-    class FakeAgent:
-        context = FakeContext()
-
-        def read_prompt(self, file: str, **kwargs) -> str:
-            raise AssertionError(f"read_prompt should not be called, got {file!r}")
-
-    data = {"result": "## available tools\nbase_tool"}
-    include_mod.IncludeRemoteToolStubs(agent=FakeAgent()).execute(data=data)
-
-    assert data["result"] == "## available tools\nbase_tool"
-
-
 def test_select_remote_exec_target_sid_ignores_disabled_clients() -> None:
     _install_fake_helpers()
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
@@ -2177,23 +2062,24 @@ def test_select_remote_exec_target_sid_requires_write_enabled_for_mutating_runti
 
 
 @pytest.mark.parametrize("mode", ["disconnected", "disabled", "read_only", "allowed"])
-@pytest.mark.parametrize("keyboard", ["yes  \n", ""])
-def test_input_remote_uses_execution_gates_and_terminal_transport(mode: str, keyboard: str) -> None:
+@pytest.mark.parametrize("code", ["yes", ""])
+def test_host_terminal_input_uses_execution_gates(mode: str, code: str) -> None:
     manager, ws_runtime, tool_mod = _load_code_execution_remote_tool(
         exec_handler=lambda payload: {"op_id": payload["op_id"], "ok": True, "result": {"output": "replied"}}
     )
-    input_mod = _reload("plugins._a0_connector.tools.input_remote")
     agent = _FakeRemoteAgent()
     if mode != "disconnected":
         ws_runtime.register_sid("sid-cli")
         ws_runtime.subscribe_sid_to_context("sid-cli", agent.context.id)
         ws_runtime.store_sid_remote_exec_metadata("sid-cli", {"enabled": mode != "disabled"})
         ws_runtime.store_sid_remote_file_metadata("sid-cli", {"enabled": True, "write_enabled": mode == "allowed"})
-    result = asyncio.run(input_mod.InputRemote(agent=agent, args={"session": 3}).execute(keyboard=keyboard))
+    result = asyncio.run(tool_mod.HostExecution(
+        agent, {"runtime": "terminal", "code": code, "session": 3}, allow_running=True,
+    ).execute())
     if mode == "allowed":
         assert result.message == "replied"
         payload = manager.calls[0]["payload"]
-        assert (payload["runtime"], payload["code"], payload["session"], payload["allow_running"]) == ("terminal", keyboard.rstrip(), 3, True)
+        assert (payload["runtime"], payload["code"], payload["session"], payload["allow_running"]) == ("terminal", code, 3, True)
         assert "keyboard" not in payload
     else:
         assert manager.calls == []
@@ -2201,14 +2087,13 @@ def test_input_remote_uses_execution_gates_and_terminal_transport(mode: str, key
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses POSIX shell quoting")
-def test_input_remote_reaches_real_program_through_execution_transport(tmp_path: Path, monkeypatch) -> None:
+def test_host_terminal_input_reaches_real_program(tmp_path: Path, monkeypatch) -> None:
     import shlex
     from agent_zero_cli.remote_exec import RemoteExecManager
 
     async def check():
         remote = RemoteExecManager(cwd=str(tmp_path), poll_interval=0.01)
         _, ws_runtime, tool_mod = _load_code_execution_remote_tool(exec_handler=remote.handle_exec_op)
-        input_mod = _reload("plugins._a0_connector.tools.input_remote")
         agent = _FakeRemoteAgent()
         ws_runtime.register_sid("sid-cli")
         ws_runtime.subscribe_sid_to_context("sid-cli", agent.context.id)
@@ -2222,7 +2107,9 @@ def test_input_remote_reaches_real_program_through_execution_transport(tmp_path:
                 tool_mod, agent, runtime="terminal", code=f"{shlex.quote(sys.executable)} -u -c {shlex.quote(code)}"
             ).execute()
             assert "Continue?" in started.message
-            result = await input_mod.InputRemote(agent=agent, args={"session": 0}).execute(keyboard="yes  \n")
+            result = await tool_mod.HostExecution(
+                agent, {"runtime": "terminal", "code": "yes", "session": 0}, allow_running=True,
+            ).execute()
             assert "REPLY=yes" in result.message
         finally:
             await remote.close()
@@ -2250,7 +2137,7 @@ def test_code_execution_remote_rejects_mutating_runtime_when_only_read_only_cli_
     _install_fake_helpers()
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
-    tool_mod = _reload("plugins._a0_connector.tools.code_execution_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_execution")
     agent = _FakeRemoteAgent()
 
     ws_runtime_mod.register_sid("sid-cli")
@@ -4534,6 +4421,6 @@ def test_text_editor_remote_requires_cli_stat_support_for_fresh_patching(tmp_pat
         ).execute()
     )
 
-    assert "Upgrade the CLI" in response.message
+    assert "could not verify file state before patching" in response.message
     assert shared_ws_manager.ops == ["stat"]
     assert target.read_text(encoding="utf-8") == "line-1\nline-2\n"
