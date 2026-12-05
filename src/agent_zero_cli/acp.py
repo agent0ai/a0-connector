@@ -383,9 +383,10 @@ class AgentZeroACPAgent:
             defer_context=True,
             remember_context=False,
         )
+        host = self.host or await _resolve_host(self.options, self.config)
         try:
             await session.connect(
-                self.host or await _resolve_host(self.options, self.config),
+                host,
                 username=os.environ.get("A0_USERNAME", "").strip(),
                 password=os.environ.get("A0_PASSWORD", ""),
                 restore_session=True,
@@ -405,6 +406,9 @@ class AgentZeroACPAgent:
             await session.close()
             if exc.code in {"AUTH_REQUIRED", "LOGIN_FAILED"}:
                 raise acp.RequestError.auth_required({"message": str(exc)}) from exc
+            if exc.code == "CONNECTOR_UNAVAILABLE":
+                message = f"Cannot reach Agent Zero at {host}. Start it, or add --host with the URL you open Agent Zero with."
+                raise acp.RequestError(-32603, message, {"details": str(exc)}) from exc
             raise
         except Exception:
             await session.close()

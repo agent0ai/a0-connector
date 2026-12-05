@@ -184,6 +184,24 @@ async def test_acp_protected_host_reports_auth_required(monkeypatch: pytest.Monk
     assert error.value.code == -32000
 
 
+class _UnreachableSession(_ProtectedSession):
+    async def connect(self, *_: object, **__: object) -> None:
+        from agent_zero_cli.session import SessionError
+
+        raise SessionError("CONNECTOR_UNAVAILABLE", "All connection attempts failed", stage="capabilities")
+
+
+@pytest.mark.anyio
+async def test_acp_unreachable_host_names_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_mod, "ConnectorSession", _UnreachableSession)
+    agent = AgentZeroACPAgent(AcpOptions(host="http://localhost:5080"), CLIConfig())
+
+    with pytest.raises(acp.RequestError) as error:
+        await agent.new_session(cwd="/tmp")
+
+    assert "Cannot reach Agent Zero at http://localhost:5080" in str(error.value)
+
+
 
 
 class _StubConnector:
