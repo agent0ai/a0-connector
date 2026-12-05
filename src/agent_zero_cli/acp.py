@@ -8,8 +8,8 @@ import getpass
 import logging
 import os
 from pathlib import Path
+import re
 import sys
-import uuid
 from typing import Any
 
 import acp
@@ -27,6 +27,7 @@ from acp.schema import (
     NewSessionResponse,
     PromptCapabilities,
     PromptResponse,
+    ToolCallLocation,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     ResumeSessionResponse,
@@ -39,7 +40,6 @@ from acp.schema import (
     SessionModeState,
     SessionResumeCapabilities,
     SetSessionConfigOptionResponse,
-    SetSessionModelResponse,
     SetSessionModeResponse,
     TerminalAuthMethod,
 )
@@ -57,6 +57,14 @@ logger = logging.getLogger(__name__)
 _MODE_OPTION = "mode"
 _PROFILE_OPTION = "agent_profile"
 _PROFILE_META = "a0.agent_profile"
+_TOOL_EVENTS = {"tool_start", "tool_output", "code_start", "code_output"}
+_HEADING_ICON = re.compile(r"^icon://\S+\s*")
+_EDIT_ACTIONS = {"write", "patch", "edit", "create", "replace", "insert", "delete"}
+_COMMANDS = {
+    "help": "Show Agent Zero ACP commands",
+    "reset": "Clear the active Agent Zero chat",
+    "version": "Show the A0 CLI version",
+}
 _MODE_PROMPTS = {
     "default": ("Default", "Use the normal Agent Zero behavior."),
     "plan": ("Plan", "Prefer planning and analysis before changing files."),
@@ -72,30 +80,38 @@ class AcpOptions:
     check: bool = False
     login: bool = False
     debug: bool = False
-    transport: str = ""
-    container_id: str = ""
 
 
 @dataclass
 class _SessionState:
     connector: ConnectorSession
     config: dict[str, Any]
+    cwd: str = ""
     replay_history: bool = False
     mode: str = "default"
     final_text: str = ""
     failure: str = ""
     cancelled: bool = False
     completed: asyncio.Event = field(default_factory=asyncio.Event)
-    sent_sequence: object = None
-    sent_text: str = ""
+    streams: dict[str, tuple[object, str]] = field(default_factory=dict)
+    tool_calls: set[str] = field(default_factory=set)
+    open_tool: str = ""
 
     def begin_turn(self) -> None:
         self.final_text = ""
         self.failure = ""
         self.cancelled = False
-        self.sent_sequence = None
-        self.sent_text = ""
+        self.streams.clear()
         self.completed.clear()
+
+    def delta(self, stream: str, sequence: object, text: str) -> str:
+        """Reduce Agent Zero's cumulative per-item snapshots to ACP's append-only chunks."""
+        last_sequence, last_text = self.streams.get(stream, (None, ""))
+        self.streams[stream] = (sequence, text)
+        if sequence == last_sequence and text.startswith(last_text):
+            return text[len(last_text) :]
+        # A new item, or a rewrite that cannot be retracted, starts a new paragraph.
+        return f"\n\n{text}" if last_text else text
 
 
 class _Observer(SessionObserver):
@@ -129,6 +145,8 @@ class AgentZeroACPAgent:
         self.host = ""
         self._conn: acp.Client | None = None
         self._sessions: dict[str, _SessionState] = {}
+        # Observer callbacks run as separate tasks; the FIFO lock keeps their updates in event order.
+        self._events = asyncio.Lock()
 
     def on_connect(self, conn: acp.Client) -> None:
         self._conn = conn
@@ -263,6 +281,10 @@ class AgentZeroACPAgent:
         if not text and not uploads:
             return PromptResponse(stop_reason="end_turn", user_message_id=message_id)
         client = _require_client(state)
+        command = text[1:].strip().lower() if text.startswith("/") and not uploads else ""
+        if command in _COMMANDS:
+            await self._run_command(state, session_id, command)
+            return PromptResponse(stop_reason="end_turn", user_message_id=message_id)
         attachments = await client.upload_attachments(uploads) if uploads else []
         state.begin_turn()
         await state.connector.send_message(text, [attachment.path for attachment in attachments])
@@ -279,6 +301,8 @@ class AgentZeroACPAgent:
             return
         state.cancelled = True
         await state.connector.pause()
+        async with self._events:
+            await self._close_tool(state, session_id, "failed")
         state.completed.set()
 
     async def close_session(self, session_id: str, **_: Any) -> CloseSessionResponse:
@@ -300,16 +324,6 @@ class AgentZeroACPAgent:
         except A0ProtocolError:
             return None
         return SetSessionModeResponse()
-
-    async def set_session_model(self, model_id: str, session_id: str, **_: Any) -> SetSessionModelResponse | None:
-        state = self._sessions.get(session_id)
-        if state is None:
-            return None
-        try:
-            await _require_client(state).acp_session("set_model", context_id=session_id, model_id=model_id)
-        except A0ProtocolError:
-            return None
-        return SetSessionModelResponse()
 
     async def set_config_option(
         self,
@@ -398,7 +412,6 @@ class AgentZeroACPAgent:
                 context_id=session_id,
                 cwd=cwd,
                 additional_directories=list(additional_directories or []),
-                mode=mode,
             )
             record = response.get("session") if isinstance(response, dict) else {}
             if isinstance(record, dict):
@@ -407,6 +420,7 @@ class AgentZeroACPAgent:
             logger.info("Using compatibility ACP session without the built-in _a0_acp endpoint")
         state.replay_history = replay
         state.mode = mode
+        state.cwd = cwd
         self._sessions[session_id] = state
         try:
             await state.connector.switch_context(session_id, has_messages_hint=replay)
@@ -417,11 +431,7 @@ class AgentZeroACPAgent:
         return mode
 
     async def _send_session_start_updates(self, session_id: str, mode: str) -> None:
-        commands = [
-            AvailableCommand(name="help", description="Show Agent Zero ACP commands"),
-            AvailableCommand(name="reset", description="Clear the active Agent Zero chat"),
-            AvailableCommand(name="version", description="Show the A0 CLI version"),
-        ]
+        commands = [AvailableCommand(name=name, description=description) for name, description in _COMMANDS.items()]
         await self._send_update(
             session_id,
             AvailableCommandsUpdate(session_update="available_commands_update", available_commands=commands),
@@ -431,6 +441,15 @@ class AgentZeroACPAgent:
             CurrentModeUpdate(session_update="current_mode_update", current_mode_id=mode),
         )
 
+    async def _run_command(self, state: _SessionState, session_id: str, command: str) -> None:
+        if command == "reset":
+            await _require_client(state).reset_chat(session_id)
+            await self._send_text(session_id, "Agent Zero chat cleared.")
+        elif command == "version":
+            await self._send_text(session_id, f"A0 CLI {__version__}")
+        else:
+            await self._send_text(session_id, "\n".join(f"/{name} - {text}" for name, text in _COMMANDS.items()))
+
     async def _handle_snapshot(self, events: list[dict[str, Any]]) -> None:
         if not events:
             return
@@ -438,42 +457,87 @@ class AgentZeroACPAgent:
         state = self._sessions.get(context_id)
         if state is None or not state.replay_history:
             return
-        for event in events:
-            await self._handle_event(event, historical=True)
+        async with self._events:
+            for event in events:
+                await self._apply_event(state, context_id, event, historical=True)
+            state.streams.clear()
         state.replay_history = False
 
-    async def _handle_event(self, event: dict[str, Any], *, historical: bool = False) -> None:
+    async def _handle_event(self, event: dict[str, Any]) -> None:
         context_id = str(event.get("context_id") or "")
         state = self._sessions.get(context_id)
-        if state is None:
-            return
+        if state is not None:
+            async with self._events:
+                await self._apply_event(state, context_id, event)
+
+    async def _apply_event(
+        self, state: _SessionState, context_id: str, event: dict[str, Any], *, historical: bool = False
+    ) -> None:
         event_type = str(event.get("event") or "")
+        sequence = event.get("sequence")
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
         text = str(data.get("text") or "")
         if event_type == "assistant_message" and text:
+            await self._close_tool(state, context_id)
             state.final_text = text
-            # Each Agent Zero log item streams cumulative snapshots; ACP message chunks append.
-            sequence = event.get("sequence")
-            if sequence == state.sent_sequence and text.startswith(state.sent_text):
-                delta = text[len(state.sent_text) :]
-            else:
-                # A new item, or a rewrite that cannot be retracted, starts a new paragraph.
-                delta = f"\n\n{text}" if state.sent_text else text
-            state.sent_sequence, state.sent_text = sequence, text
-            if delta:
-                await self._send_text(context_id, delta)
-            return
-        if historical or event_type not in {"tool_start", "tool_output", "code_start", "code_output"}:
-            return
-        sequence = str(event.get("sequence") or uuid.uuid4().hex)
-        title = str(data.get("heading") or event_type.replace("_", " ").title())
+            await self._send_text(context_id, state.delta("message", sequence, text))
+        elif event_type == "status" and meta.get("thoughts"):
+            await self._close_tool(state, context_id)
+            thoughts = meta["thoughts"]
+            text = "\n".join(map(str, thoughts)) if isinstance(thoughts, list) else str(thoughts)
+            if delta := state.delta("thought", sequence, text):
+                await self._send_update(context_id, acp.update_agent_thought_text(delta))
+        elif event_type == "error" and not historical:
+            await self._close_tool(state, context_id, "failed")
+        elif event_type in _TOOL_EVENTS:
+            await self._tool_event(state, context_id, sequence, event_type, data, meta, historical)
+
+    async def _tool_event(
+        self,
+        state: _SessionState,
+        context_id: str,
+        sequence: object,
+        event_type: str,
+        data: dict[str, Any],
+        meta: dict[str, Any],
+        historical: bool,
+    ) -> None:
         tool_id = f"a0-{context_id}-{sequence}"
-        update = acp.start_tool_call(tool_id, title, kind="other", status="completed", raw_output=text or data)
-        await self._send_update(context_id, update)
+        text = str(data.get("text") or "")
+        title = _HEADING_ICON.sub("", str(data.get("heading") or "")) or str(meta.get("_tool_name") or "Tool")
+        content = [acp.tool_content(acp.text_block(text))] if text else None
+        if tool_id in state.tool_calls:
+            await self._send_update(context_id, acp.update_tool_call(tool_id, title=title, content=content))
+            return
+        await self._close_tool(state, context_id)
+        state.tool_calls.add(tool_id)
+        kind, locations = _tool_kind(event_type, meta, state.cwd)
+        await self._send_update(
+            context_id,
+            acp.start_tool_call(
+                tool_id,
+                title,
+                kind=kind,
+                status="completed" if historical else "in_progress",
+                content=content,
+                locations=locations,
+                raw_input=meta or None,
+            ),
+        )
+        if not historical:
+            state.open_tool = tool_id
+
+    async def _close_tool(self, state: _SessionState, session_id: str, status: str = "completed") -> None:
+        if state.open_tool:
+            tool_id, state.open_tool = state.open_tool, ""
+            await self._send_update(session_id, acp.update_tool_call(tool_id, status=status))
 
     async def _complete(self, context_id: str) -> None:
         state = self._sessions.get(context_id)
         if state is not None:
+            async with self._events:
+                await self._close_tool(state, context_id)
             state.completed.set()
 
     async def _fail_active_session(self, message: str) -> None:
@@ -548,6 +612,16 @@ async def _config_options(state: _SessionState, session_id: str) -> list[Session
             )
         )
     return options
+
+
+def _tool_kind(event_type: str, meta: dict[str, Any], cwd: str) -> tuple[str, list[ToolCallLocation] | None]:
+    if event_type.startswith("code"):
+        return "execute", None
+    path = str(meta.get("path") or "")
+    if not path or not cwd or not Path(path).is_absolute() or not Path(path).is_relative_to(cwd):
+        return "other", None
+    action = str(meta.get("action") or "").lower()
+    return ("edit" if action in _EDIT_ACTIONS else "read"), [ToolCallLocation(path=path)]
 
 
 def _modes(current: str) -> SessionModeState:
@@ -666,42 +740,6 @@ async def _login_for_acp(options: AcpOptions, config: CLIConfig) -> int:
         await client.disconnect(close_http=True, notify=False)
 
 
-async def _transport_config(options: AcpOptions, config: CLIConfig) -> tuple[str, dict[str, Any]]:
-    host = await _resolve_host(options, config)
-    client = A0Client(host)
-    try:
-        capabilities = await client.fetch_capabilities()
-        if bool(capabilities.get("auth_required")):
-            client.restore_session(host)
-            if not await client.verify_session():
-                username = os.environ.get("A0_USERNAME", "").strip()
-                password = os.environ.get("A0_PASSWORD", "")
-                if not username or not password or not await client.login(username, password):
-                    return host, {}
-        return host, await _acp_config(client)
-    except Exception:
-        return host, {}
-    finally:
-        await client.disconnect(close_http=True, notify=False)
-
-
-def _container_command(options: AcpOptions, config: dict[str, Any]) -> list[str]:
-    container_id = options.container_id or str(config.get("container_id") or "").strip()
-    if not container_id:
-        raise RuntimeError("Container ACP transport requires hidden _a0_acp.container_id configuration.")
-    return [
-        "docker",
-        "exec",
-        "-i",
-        "-w",
-        str(config.get("container_workdir") or "/a0"),
-        container_id,
-        str(config.get("container_python") or "/opt/venv-a0/bin/python"),
-        "-m",
-        "usr.plugins.a0_acp",
-    ] + (["--debug"] if options.debug else [])
-
-
 def _setup_logging(debug: bool) -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
@@ -718,12 +756,8 @@ def run_acp(options: AcpOptions) -> int:
     config = load_config()
     if options.login:
         return asyncio.run(_login_for_acp(options, config))
-    host, remote_config = asyncio.run(_transport_config(options, config))
-    transport = options.transport or str(remote_config.get("transport") or "connector")
-    if transport == "container":
-        os.execvp("docker", _container_command(options, remote_config))
     resolved_options = AcpOptions(
-        host=host,
+        host=asyncio.run(_resolve_host(options, config)),
         workspace=options.workspace,
         discover_instances=options.discover_instances,
         debug=options.debug,

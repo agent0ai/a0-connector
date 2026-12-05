@@ -8,7 +8,7 @@ import pytest
 from acp.schema import AuthCapabilities, ClientCapabilities
 
 from agent_zero_cli import acp as acp_mod
-from agent_zero_cli.acp import AcpOptions, AgentZeroACPAgent, _SessionState, _container_command, _login_for_acp, _prompt_parts
+from agent_zero_cli.acp import AcpOptions, AgentZeroACPAgent, _SessionState, _login_for_acp, _prompt_parts
 from agent_zero_cli.config import CLIConfig
 
 
@@ -27,7 +27,7 @@ class _Binary:
         self.data = data
 
 
-def test_acp_prompt_and_container_translation() -> None:
+def test_acp_prompt_translation() -> None:
     text, uploads = _prompt_parts(
         [_Text("  inspect this  "), _Binary(base64.b64encode(b"png").decode())]
     )
@@ -36,10 +36,6 @@ def test_acp_prompt_and_container_translation() -> None:
     assert [(upload.filename, upload.content, upload.mime_type) for upload in uploads] == [
         ("acp-1", b"png", "image/png")
     ]
-    assert _container_command(
-        AcpOptions(debug=True),
-        {"container_id": "agent-zero", "container_workdir": "/a0", "container_python": "python"},
-    ) == ["docker", "exec", "-i", "-w", "/a0", "agent-zero", "python", "-m", "usr.plugins.a0_acp", "--debug"]
 
 
 @pytest.mark.anyio
@@ -222,7 +218,7 @@ async def test_acp_assistant_message_streams_only_deltas() -> None:
 
     # a new turn resets the delta cursor
     state.begin_turn()
-    assert state.sent_text == ""
+    assert state.streams == {}
 
 
 @pytest.mark.anyio

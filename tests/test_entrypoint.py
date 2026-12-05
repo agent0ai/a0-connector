@@ -341,8 +341,6 @@ def test_main_acp_login_routes_without_starting_the_tui(
             "check": False,
             "login": True,
             "debug": True,
-            "transport": None,
-            "container_id": None,
         }
     ]
 
