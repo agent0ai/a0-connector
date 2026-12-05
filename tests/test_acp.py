@@ -61,7 +61,7 @@ async def test_acp_initialize_advertises_terminal_login_only_when_supported() ->
     method = response.auth_methods[0]
     assert method.id == "a0-web-login"
     assert method.type == "terminal"
-    assert method.args == ["--login"]
+    assert method.args == ["acp", "--login"]
 
 
 class _LoginClient:
@@ -161,3 +161,27 @@ async def test_acp_login_does_not_persist_failed_credentials(
     assert client.persisted_hosts == []
     assert client.disconnected is True
     assert "login failed" in capsys.readouterr().err
+
+
+class _ProtectedSession:
+    def __init__(self, *_: object, **__: object) -> None:
+        self.closed = False
+
+    async def connect(self, *_: object, **__: object) -> None:
+        from agent_zero_cli.session import SessionError
+
+        raise SessionError("AUTH_REQUIRED", "auth required", stage="login")
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.anyio
+async def test_acp_protected_host_reports_auth_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acp_mod, "ConnectorSession", _ProtectedSession)
+    agent = AgentZeroACPAgent(AcpOptions(host="http://agent.test"), CLIConfig())
+
+    with pytest.raises(acp.RequestError) as error:
+        await agent.new_session(cwd="/tmp")
+
+    assert error.value.code == -32000

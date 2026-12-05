@@ -341,6 +341,11 @@ class AgentZeroACPAgent:
             session.remote_exec.set_enabled(session.remote_exec_enabled)
             await session.refresh_remote_tool_metadata()
             return _SessionState(connector=session, config=config)
+        except SessionError as exc:
+            await session.close()
+            if exc.code in {"AUTH_REQUIRED", "LOGIN_FAILED"}:
+                raise acp.RequestError.auth_required({"message": str(exc)}) from exc
+            raise
         except Exception:
             await session.close()
             raise
@@ -538,7 +543,7 @@ def _auth_methods(client_capabilities: Any) -> list[TerminalAuthMethod]:
             id="a0-web-login",
             name="Sign in to Agent Zero",
             description="Sign in with the configured Agent Zero web account.",
-            args=["--login"],
+            args=["acp", "--login"],
             type="terminal",
         )
     ]
