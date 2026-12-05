@@ -85,17 +85,17 @@ async def test_acp_assistant_message_streams_only_deltas() -> None:
 
 
 @pytest.mark.anyio
-async def test_acp_assistant_message_rewrite_separates_new_text() -> None:
-    """A mid-turn snapshot rewrite keeps every byte instead of gluing copies."""
+async def test_acp_assistant_message_separates_items_and_rewrites() -> None:
+    """New log items and in-place rewrites start a new paragraph instead of gluing copies."""
     agent = AgentZeroACPAgent(AcpOptions(host="http://agent.test"), CLIConfig())
     state = _SessionState(connector=_StubConnector(), config={})
     agent._sessions["ctx-2"] = state
     conn = _RecordingConn()
     agent._conn = conn
 
-    await agent._handle_event({"context_id": "ctx-2", "event": "assistant_message", "data": {"text": "first draft"}})
-    await agent._handle_event({"context_id": "ctx-2", "event": "assistant_message", "data": {"text": "rewritten answer"}})
+    for sequence, text in [(1, "Checking"), (1, "Checking files"), (2, "Done"), (2, "Redone")]:
+        await agent._handle_event(
+            {"context_id": "ctx-2", "sequence": sequence, "event": "assistant_message", "data": {"text": text}}
+        )
 
-    assert conn.chunks == ["first draft", "\nrewritten answer"]
-    joined = "".join(conn.chunks)
-    assert "first draft" in joined and "rewritten answer" in joined
+    assert conn.chunks == ["Checking", " files", "\n\nDone", "\n\nRedone"]
