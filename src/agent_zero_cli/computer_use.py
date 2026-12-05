@@ -27,6 +27,7 @@ from agent_zero_cli.config import (
     save_computer_use_restore_token,
     save_computer_use_trust_mode,
 )
+from agent_zero_cli.text_utils import coerce_bool
 
 HELPER_PYTHON = "/usr/bin/python3"
 _HOST_ARTIFACT_ROOT_ENV = "A0_COMPUTER_USE_HOST_ARTIFACT_ROOT"
@@ -36,6 +37,7 @@ _DEBUG_LOG_ENV = "A0_COMPUTER_USE_DEBUG_LOG"
 _DEFAULT_CONTAINER_ARTIFACT_ROOT = "/a0/tmp/_a0_connector/computer_use"
 _HELPER_PROTOCOL_NOISE_MAX_LINES = 8
 _HELPER_STDIO_LIMIT = 32 * 1024 * 1024
+_CAPTURE_ARTIFACT_MAX_BYTES = 25 * 1024 * 1024
 _HELPER_DEFAULT_RESPONSE_TIMEOUT_SECONDS = 30.0
 _HELPER_RESPONSE_GRACE_SECONDS = 8.0
 _HELPER_CLOSE_DRAIN_TIMEOUT_SECONDS = 1.0
@@ -71,6 +73,7 @@ _MUTATING_ACTIONS = {
     "element_action",
     "ax_action",
     "uia_action",
+    "tag_replace",
 }
 _SUPPORTED_DISPATCH_MODES = {"background", "foreground", "auto"}
 _DEFAULT_FRESH_CAPTURE_TIMEOUT_SECONDS = 0.45
@@ -169,9 +172,22 @@ def _capture_artifact_from_path(path: str) -> dict[str, str] | None:
     if not capture_path.is_file():
         return None
     try:
+        source_size = capture_path.stat().st_size
+        if source_size > _CAPTURE_ARTIFACT_MAX_BYTES:
+            raise ValueError(
+                "Computer Use capture is too large to return inline "
+                f"({source_size} bytes, limit {_CAPTURE_ARTIFACT_MAX_BYTES} bytes). "
+                "Use the saved host file through the HTTP bulk-transfer path."
+            )
         payload = capture_path.read_bytes()
     except OSError:
         return None
+    if len(payload) > _CAPTURE_ARTIFACT_MAX_BYTES:
+        raise ValueError(
+            "Computer Use capture grew beyond the inline limit while being read "
+            f"({len(payload)} bytes, limit {_CAPTURE_ARTIFACT_MAX_BYTES} bytes). "
+            "Use the saved host file through the HTTP bulk-transfer path."
+        )
     return {
         "filename": capture_path.name,
         "mime": "image/png",
@@ -253,7 +269,7 @@ def _helper_response_timeout_seconds(payload: dict[str, Any]) -> float:
 def _helper_timeout_response(payload: dict[str, Any], *, request_id: str, timeout: float) -> dict[str, Any]:
     action = str(payload.get("action", "") or "").strip().lower()
     if action == "start_session":
-        if _coerce_bool(payload.get("allow_prompt")):
+        if coerce_bool(payload.get("allow_prompt")):
             message = (
                 "Timed out while waiting for the platform permission prompt. "
                 "Run /computer-use on and approve the prompt if shown."
@@ -354,21 +370,6 @@ def _coerce_float(value: object, *, name: str, default: float | None = None) -> 
         raise ValueError(f"{name} must be a number") from exc
 
 
-def _coerce_bool(value: object, *, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    normalized = str(value).strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off", ""}:
-        return False
-    return default
-
-
 def _normalize_dispatch(value: object, *, default: str = "background") -> str:
     dispatch = str(value or default).strip().lower()
     if not dispatch:
@@ -407,12 +408,17 @@ def _backend_metadata_from_selection(selection: ComputerUseBackendSelection) -> 
             ),
             "support_reason": selection.support_reason,
         }
+    features = spec.features if selection.supported else ()
     return {
         "backend_id": spec.backend_id,
         "backend_family": spec.backend_family,
-        "features": list(spec.features),
+        "features": list(features),
         "contract_version": COMPUTER_USE_CONTRACT_VERSION,
-        "capabilities": spec.capabilities(),
+        "capabilities": computer_use_capabilities_from_features(
+            backend_id=spec.backend_id,
+            backend_family=spec.backend_family,
+            features=features,
+        ),
         "support_reason": selection.support_reason,
     }
 
@@ -422,6 +428,7 @@ class _HelperSession:
     context_id: str
     process: asyncio.subprocess.Process | None = None
     stderr_task: asyncio.Task[None] | None = None
+    stderr_tail: bytes = b""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     session_id: str = ""
     active: bool = False
@@ -469,6 +476,10 @@ class ComputerUseManager:
     @property
     def status_detail(self) -> str:
         return self.last_error
+
+    @property
+    def launcher_tag_supported(self) -> bool:
+        return "a0-tag" in set(self._backend_metadata.get("features") or [])
 
     def hello_metadata(self) -> dict[str, Any]:
         metadata = {
@@ -631,6 +642,65 @@ class ComputerUseManager:
 
     async def disconnect(self) -> None:
         await self.close()
+
+    async def tag_context(self) -> dict[str, Any]:
+        response = await self._tag_action("tag_context")
+        if not bool(response.get("ok")):
+            session = self._sessions.get("launcher-tag")
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    await self._stop_session(f"tag-{uuid.uuid4().hex}", session)
+        return response
+
+    async def tag_replace(self, target_token: str, replacement: str) -> dict[str, Any]:
+        return await self._tag_action(
+            "tag_replace",
+            target_token=str(target_token or "").strip(),
+            replacement=str(replacement or ""),
+        )
+
+    async def tag_release(self, target_token: str) -> dict[str, Any]:
+        context_id = "launcher-tag"
+        session = self._sessions.get(context_id)
+        if session is None or not session.active or not session.session_id:
+            return self._success(f"tag-{uuid.uuid4().hex}", {"released": False})
+        try:
+            return await self._dispatch_session_action(
+                f"tag-{uuid.uuid4().hex}",
+                session,
+                {
+                    "action": "tag_release",
+                    "context_id": context_id,
+                    "target_token": str(target_token or "").strip(),
+                },
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                await self._stop_session(f"tag-{uuid.uuid4().hex}", session)
+
+    async def _tag_action(self, action: str, **payload: Any) -> dict[str, Any]:
+        op_id = f"tag-{uuid.uuid4().hex}"
+        if not self.launcher_tag_supported:
+            return self._error(
+                op_id,
+                _UNSUPPORTED_ERROR,
+                message="A0 Tag is not supported by this Computer Use backend.",
+            )
+        if not self.supported:
+            return self._error(op_id, _UNSUPPORTED_ERROR)
+        if not self.enabled:
+            return self._error(op_id, _DISABLED_ERROR)
+        context_id = "launcher-tag"
+        session = self._sessions.setdefault(context_id, _HelperSession(context_id=context_id))
+        if not session.active or not session.session_id:
+            started = await self._start_session(op_id, session)
+            if not bool(started.get("ok")):
+                return started
+        return await self._dispatch_session_action(
+            op_id,
+            session,
+            {"action": action, "context_id": context_id, **payload},
+        )
 
     async def rearm(self, context_id: str | None = None) -> dict[str, Any]:
         """Prompt the user once and keep the resulting approved session attached."""
@@ -1059,6 +1129,8 @@ class ComputerUseManager:
             request = self._normalize_action_payload(action, payload, context_id=context_id)
             return await self._dispatch_session_action(op_id, session, request)
         except ValueError as exc:
+            if action == "capture":
+                self._prune_capture_artifacts()
             self._set_status("error", error=str(exc))
             return self._error(op_id, "BAD_REQUEST", message=str(exc))
 
@@ -1078,7 +1150,7 @@ class ComputerUseManager:
             request["session_id"] = session_id
 
         if action == "capture":
-            if _coerce_bool(payload.get("fresh")):
+            if coerce_bool(payload.get("fresh")):
                 request["fresh"] = True
             if payload.get("fresh_after") is not None:
                 request["fresh_after"] = _coerce_float(payload.get("fresh_after"), name="fresh_after")
@@ -1091,9 +1163,9 @@ class ComputerUseManager:
 
         if action == "list_windows":
             if payload.get("include_hidden") is not None:
-                request["include_hidden"] = _coerce_bool(payload.get("include_hidden"))
+                request["include_hidden"] = coerce_bool(payload.get("include_hidden"))
             if payload.get("include_offscreen") is not None:
-                request["include_offscreen"] = _coerce_bool(payload.get("include_offscreen"))
+                request["include_offscreen"] = coerce_bool(payload.get("include_offscreen"))
             if payload.get("max_windows") is not None:
                 max_windows = _coerce_int(payload.get("max_windows"), name="max_windows")
                 if max_windows < 1:
@@ -1138,7 +1210,7 @@ class ComputerUseManager:
                 request["value"] = payload.get("value")
             if payload.get("text") is not None:
                 request["text"] = str(payload.get("text") or "")
-            if _coerce_bool(payload.get("submit")):
+            if coerce_bool(payload.get("submit")):
                 request["submit"] = True
             if (
                 "element_index" not in request
@@ -1206,7 +1278,7 @@ class ComputerUseManager:
                 request["value"] = payload.get("value")
             if payload.get("text") is not None:
                 request["text"] = str(payload.get("text") or "")
-            if _coerce_bool(payload.get("submit")):
+            if coerce_bool(payload.get("submit")):
                 request["submit"] = True
             return request
 
@@ -1254,7 +1326,7 @@ class ComputerUseManager:
             request["text"] = text
             if payload.get("window_id") is not None:
                 request["window_id"] = str(payload.get("window_id") or "").strip()
-            if _coerce_bool(payload.get("submit")):
+            if coerce_bool(payload.get("submit")):
                 request["submit"] = True
             return request
 
@@ -1314,6 +1386,8 @@ class ComputerUseManager:
                 status=session.status,
             )
             return session
+        if process is not None:
+            await self._close_helper_session(session)
 
         helper_target = str(getattr(self._backend_spec, "helper_target", "") or "").strip()
         if not helper_target:
@@ -1329,10 +1403,20 @@ class ComputerUseManager:
         pythonpath_entries = [str(Path(__file__).resolve().parents[1])]
         if (helper_path.parent / "__init__.py").exists():
             pythonpath_entries.append(str(helper_path.parent.parent))
-        existing_pythonpath = helper_env.get("PYTHONPATH", "")
-        if existing_pythonpath:
-            pythonpath_entries.extend(part for part in existing_pythonpath.split(os.pathsep) if part)
-        helper_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pythonpath_entries))
+        helper_command = [helper_python, helper_target, "--stdio"]
+        if interpreter_strategy == "current_python":
+            existing_pythonpath = helper_env.get("PYTHONPATH", "")
+            if existing_pythonpath:
+                pythonpath_entries.extend(part for part in existing_pythonpath.split(os.pathsep) if part)
+            helper_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pythonpath_entries))
+        else:
+            # System extensions must win over wheels built for the CLI's Python.
+            helper_command = [
+                helper_python, "-I", "-c",
+                "import json, runpy, sys; sys.path.extend(json.loads(sys.argv[1])); "
+                "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+                json.dumps(pythonpath_entries), helper_target, "--stdio",
+            ]
 
         self._debug(
             "helper.launch",
@@ -1342,9 +1426,7 @@ class ComputerUseManager:
             interpreter_strategy=interpreter_strategy or "default",
         )
         process = await asyncio.create_subprocess_exec(
-            helper_python,
-            helper_target,
-            "--stdio",
+            *helper_command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1352,26 +1434,39 @@ class ComputerUseManager:
             env=helper_env,
         )
         session.process = process
-        session.stderr_task = asyncio.create_task(self._drain_stderr(process))
+        session.stderr_tail = b""
+        session.stderr_task = asyncio.create_task(self._drain_stderr(session))
         session.active = False
         session.status = "idle"
         session.session_id = ""
         self._debug("helper.launch.ok", context_id=session.context_id, pid=getattr(process, "pid", None))
         return session
 
-    async def _drain_stderr(self, process: asyncio.subprocess.Process) -> None:
-        if process.stderr is None:
+    async def _drain_stderr(self, session: _HelperSession) -> None:
+        process = session.process
+        if process is None or process.stderr is None:
             return
         try:
             while True:
                 line = await process.stderr.readline()
                 if not line:
                     return
+                session.stderr_tail = (session.stderr_tail + line)[-4096:]
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
                     self._debug("helper.stderr", line=text, pid=getattr(process, "pid", None))
         except Exception:
             return
+
+    async def _helper_exit_error(self, session: _HelperSession) -> RuntimeError:
+        if session.stderr_task is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(session.stderr_task), timeout=0.2)
+        helper_target = getattr(self._backend_spec, "helper_target", "") or _helper_script_path()
+        detail = session.stderr_tail.decode("utf-8", errors="replace").strip() or (
+            "Set A0_COMPUTER_USE_DEBUG=1 and A0_COMPUTER_USE_DEBUG_LOG to capture diagnostics."
+        )
+        return RuntimeError(f"computer use helper exited ({helper_target}):\n{detail}")
 
     async def _helper_request(self, session: _HelperSession, request: dict[str, Any]) -> dict[str, Any]:
         await self._ensure_helper(session)
@@ -1379,7 +1474,7 @@ class ComputerUseManager:
         if process is None or process.stdin is None or process.stdout is None:
             raise RuntimeError("computer use helper is unavailable")
         if process.returncode is not None:
-            raise RuntimeError("computer use helper exited unexpectedly")
+            raise await self._helper_exit_error(session)
 
         payload = dict(request)
         payload.setdefault("request_id", uuid.uuid4().hex)
@@ -1395,11 +1490,14 @@ class ComputerUseManager:
         deadline = started_at + response_timeout
 
         async with session.lock:
-            process.stdin.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
-            _drained, timed_out_io_task = await _await_helper_io(
-                process.stdin.drain(),
-                timeout=deadline - time.monotonic(),
-            )
+            try:
+                process.stdin.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
+                _drained, timed_out_io_task = await _await_helper_io(
+                    process.stdin.drain(),
+                    timeout=deadline - time.monotonic(),
+                )
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                raise await self._helper_exit_error(session) from exc
             if timed_out_io_task is not None:
                 response = _helper_timeout_response(
                     payload,
@@ -1422,7 +1520,7 @@ class ComputerUseManager:
                         close_timed_out_helper = True
                         break
                     if not raw:
-                        raise RuntimeError("computer use helper closed its stdout")
+                        raise await self._helper_exit_error(session)
 
                     raw_text = raw.decode("utf-8", errors="replace").strip()
                     if not raw_text:
@@ -1522,7 +1620,7 @@ class ComputerUseManager:
             self._prune_capture_artifacts()
             capture_host_path, capture_container_path = self._next_capture_paths(session.context_id)
             helper_request["capture_path"] = capture_host_path
-            if _coerce_bool(helper_request.get("fresh")):
+            if coerce_bool(helper_request.get("fresh")):
                 if session.last_action_completed_at > 0:
                     helper_request.setdefault("fresh_after", session.last_action_completed_at)
                 helper_request.setdefault(
@@ -1563,7 +1661,7 @@ class ComputerUseManager:
                     result_dict.pop("host_path", None)
                     result_dict.pop("container_path", None)
                     self._prune_capture_artifacts()
-            if _coerce_bool(helper_request.get("fresh")):
+            if action_name == "capture" and coerce_bool(helper_request.get("fresh")):
                 result_dict.setdefault("fresh", True)
                 fresh_after = helper_request.get("fresh_after")
                 if fresh_after is not None:
@@ -1614,7 +1712,11 @@ class ComputerUseManager:
             return self._success(op_id, result)
 
         allow_prompt = self.trust_mode != "allow"
-        if self._uses_macos_permission_setup() and allow_prompt:
+        if (
+            self._uses_macos_permission_setup()
+            and session.context_id != "launcher-tag"
+            and allow_prompt
+        ):
             prepared = await self._prepare_macos_permissions(
                 session,
                 prompt=True,
@@ -1649,7 +1751,7 @@ class ComputerUseManager:
             request["allow_prompt"] = True
             request["request_timeout_seconds"] = 180.0
 
-        self._set_status(self._starting_status(allow_prompt=_coerce_bool(request.get("allow_prompt"))))
+        self._set_status(self._starting_status(allow_prompt=coerce_bool(request.get("allow_prompt"))))
         response = await self._helper_request(session, request)
         return self._normalize_helper_response(op_id, session, response, action="start_session")
 

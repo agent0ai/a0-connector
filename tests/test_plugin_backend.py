@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import importlib
 import json
 import os
@@ -99,7 +100,9 @@ def _install_fake_helpers(
     tool_mod = types.ModuleType("helpers.tool")
     tool_policy_mod = types.ModuleType("helpers.tool_policy")
     tool_policy_mod.resolve_tool = lambda *args, **kwargs: types.SimpleNamespace(allowed=True)
+    tool_policy_mod.ensure_tool_allowed = lambda *args, **kwargs: None
     ws_mod = types.ModuleType("helpers.ws")
+    ws_limits_mod = types.ModuleType("helpers.ws_limits")
     ws_manager_mod = types.ModuleType("helpers.ws_manager")
 
     class ApiHandler:
@@ -126,6 +129,17 @@ def _install_fake_helpers(
             self.message = message
             self.break_loop = break_loop
             self.additional = additional
+
+    def _coerce_bool(value: object, default: bool) -> bool:
+        if isinstance(value, (bool, int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"1", "true", "yes", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "off"}:
+                return False
+        return default
 
     class PrintStyle:
         def __init__(self, *args, **kwargs) -> None:
@@ -154,13 +168,42 @@ def _install_fake_helpers(
             self.method = method
             self.name = name or self.__class__.__name__.lower()
 
+    class HandlerWsManager:
+        def set_peer_max_payload_bytes(
+            self,
+            namespace: str,
+            sid: str,
+            max_payload_bytes: int,
+        ) -> None:
+            del namespace, sid, max_payload_bytes
+
     class WsHandler:
-        def __init__(self, app=None, thread_lock=None) -> None:
+        def __init__(
+            self,
+            app=None,
+            thread_lock=None,
+            *,
+            manager=None,
+            namespace: str = "/ws",
+        ) -> None:
             self.app = app
             self.thread_lock = thread_lock
+            self._manager = manager or HandlerWsManager()
+            self._namespace = namespace
 
-        async def emit_to(self, sid: str, event: str, payload: dict, correlation_id: str | None = None) -> None:
-            del sid, event, payload, correlation_id
+        @property
+        def manager(self):
+            return self._manager
+
+        async def emit_to(
+            self,
+            sid: str,
+            event: str,
+            payload: dict,
+            correlation_id: str | None = None,
+            max_payload_bytes: int | None = None,
+        ) -> None:
+            del sid, event, payload, correlation_id, max_payload_bytes
             return None
 
     class WsResult(dict):
@@ -186,9 +229,33 @@ def _install_fake_helpers(
     class ConnectionNotFoundError(Exception):
         pass
 
+    class WsPayloadTooLargeError(ValueError):
+        def __init__(self, event_type: str, actual_bytes: int, limit_bytes: int) -> None:
+            self.event_type = event_type
+            self.actual_bytes = actual_bytes
+            self.limit_bytes = limit_bytes
+            super().__init__("PAYLOAD_TOO_LARGE")
+
+        def details(self) -> dict[str, object]:
+            return {
+                "type": "payload_too_large",
+                "event": self.event_type,
+                "actual_bytes": self.actual_bytes,
+                "limit_bytes": self.limit_bytes,
+                "alternative": "http_bulk_transfer",
+            }
+
     class SharedWsManager:
-        async def emit_to(self, namespace: str, sid: str, event: str, payload: dict, handler_id: str | None = None) -> None:
-            del namespace, sid, event, payload, handler_id
+        async def emit_to(
+            self,
+            namespace: str,
+            sid: str,
+            event: str,
+            payload: dict,
+            handler_id: str | None = None,
+            max_payload_bytes: int | None = None,
+        ) -> None:
+            del namespace, sid, event, payload, handler_id, max_payload_bytes
             return None
 
     def raw_message(*, raw_content, preview=None):
@@ -371,9 +438,18 @@ def _install_fake_helpers(
     print_style_mod.PrintStyle = PrintStyle
     tool_mod.Response = ToolResponse
     tool_mod.Tool = Tool
+    tool_mod.coerce_bool = _coerce_bool
     ws_mod.NAMESPACE = "/ws"
     ws_mod.WsHandler = WsHandler
+    ws_limits_mod.A0_WS_MAX_PAYLOAD_BYTES = 50 * 1024 * 1024
+    ws_limits_mod.LEGACY_WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+    ws_limits_mod.peer_ws_max_payload_bytes = lambda value: (
+        min(int(value), 50 * 1024 * 1024)
+        if isinstance(value, int) and value > 0
+        else 4 * 1024 * 1024
+    )
     ws_manager_mod.ConnectionNotFoundError = ConnectionNotFoundError
+    ws_manager_mod.WsPayloadTooLargeError = WsPayloadTooLargeError
     ws_manager_mod.WsResult = WsResult
     ws_manager_mod.get_shared_ws_manager = lambda: (
         shared_ws_manager if shared_ws_manager is not None else SharedWsManager()
@@ -393,6 +469,7 @@ def _install_fake_helpers(
     sys.modules["helpers.tool"] = tool_mod
     sys.modules["helpers.tool_policy"] = tool_policy_mod
     sys.modules["helpers.ws"] = ws_mod
+    sys.modules["helpers.ws_limits"] = ws_limits_mod
     sys.modules["helpers.ws_manager"] = ws_manager_mod
     helpers_pkg.git = git_mod
 
@@ -410,6 +487,7 @@ def _install_fake_helpers(
         sys.modules[module_name] = types.ModuleType(module_name)
 
     files_mod = sys.modules["helpers.files"]
+    sys.modules["helpers.settings"].get_settings = lambda: {}
     fake_base_dir = Path(tempfile.gettempdir()) / "a0-connector-plugin-tests"
     files_mod.get_abs_path = lambda *parts: str(fake_base_dir.joinpath(*map(str, parts)))
     files_mod.normalize_a0_path = lambda path: str(path)
@@ -441,6 +519,7 @@ def _install_fake_helpers(
     helpers_pkg.tool = tool_mod
     helpers_pkg.tool_policy = tool_policy_mod
     helpers_pkg.ws = ws_mod
+    helpers_pkg.ws_limits = ws_limits_mod
     helpers_pkg.ws_manager = ws_manager_mod
 
     plugins_pkg._model_config = sys.modules["plugins._model_config"]
@@ -455,15 +534,29 @@ def _reload(module_name: str):
 
 def _reset_ws_runtime_state(ws_runtime_mod) -> None:
     with ws_runtime_mod._state_lock:
+        for transfer in ws_runtime_mod._incoming_transfers.values():
+            if transfer.timeout is not None:
+                transfer.timeout.cancel()
+            if transfer.temp_path is not None:
+                transfer.temp_path.unlink(missing_ok=True)
+        ws_runtime_mod._incoming_transfers.clear()
+        ws_runtime_mod._outgoing_transfers.clear()
         ws_runtime_mod._context_subscriptions.clear()
         ws_runtime_mod._sid_contexts.clear()
         ws_runtime_mod._pending_file_ops.clear()
         ws_runtime_mod._pending_exec_ops.clear()
         ws_runtime_mod._pending_computer_use_ops.clear()
+        ws_runtime_mod._pending_browser_ops.clear()
+        ws_runtime_mod._pending_gateway_controls.clear()
         ws_runtime_mod._remote_tree_snapshots.clear()
         ws_runtime_mod._sid_computer_use_metadata.clear()
+        ws_runtime_mod._sid_host_browser_metadata.clear()
         ws_runtime_mod._sid_remote_file_metadata.clear()
         ws_runtime_mod._sid_remote_exec_metadata.clear()
+        ws_runtime_mod._sid_launcher_gateway_metadata.clear()
+        ws_runtime_mod._sid_ws_max_payload_bytes.clear()
+        ws_runtime_mod._sid_transfer_protocol.clear()
+        ws_runtime_mod._replaced_gateway_sids.clear()
 
 
 class _FakeCliWsManager:
@@ -479,8 +572,9 @@ class _FakeCliWsManager:
         event: str,
         payload: dict,
         handler_id: str | None = None,
+        max_payload_bytes: int | None = None,
     ) -> None:
-        del namespace, event, handler_id
+        del namespace, event, handler_id, max_payload_bytes
         self.calls.append({"sid": sid, "payload": dict(payload)})
 
         result = self.file_op_handler(dict(payload))
@@ -516,8 +610,9 @@ class _FakeExecWsManager:
         event: str,
         payload: dict,
         handler_id: str | None = None,
+        max_payload_bytes: int | None = None,
     ) -> None:
-        del namespace, event, handler_id
+        del namespace, event, handler_id, max_payload_bytes
         self.calls.append({"sid": sid, "payload": dict(payload)})
 
         result = self.exec_handler(dict(payload))
@@ -545,8 +640,9 @@ class _FakeComputerUseWsManager:
         event: str,
         payload: dict,
         handler_id: str | None = None,
+        max_payload_bytes: int | None = None,
     ) -> None:
-        del namespace, event, handler_id
+        del namespace, event, handler_id, max_payload_bytes
         self.calls.append({"sid": sid, "payload": dict(payload)})
 
         result = self.computer_use_handler(dict(payload))
@@ -589,7 +685,7 @@ def _load_text_editor_remote_tool(*, file_op_handler):
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
     shared_ws_manager.ws_runtime_mod = ws_runtime_mod
-    tool_mod = _reload("plugins._a0_connector.tools.text_editor_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_text_editor")
     return shared_ws_manager, ws_runtime_mod, tool_mod
 
 
@@ -606,7 +702,7 @@ def _load_code_execution_remote_tool(
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
     shared_ws_manager.ws_runtime_mod = ws_runtime_mod
-    tool_mod = _reload("plugins._a0_connector.tools.code_execution_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_execution")
     return shared_ws_manager, ws_runtime_mod, tool_mod
 
 
@@ -616,7 +712,7 @@ def _load_computer_use_remote_tool(*, computer_use_handler):
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
     shared_ws_manager.ws_runtime_mod = ws_runtime_mod
-    tool_mod = _reload("plugins._a0_connector.tools.computer_use_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_computer_use")
     return shared_ws_manager, ws_runtime_mod, tool_mod
 
 
@@ -625,7 +721,7 @@ def _create_text_editor_remote(
     agent: _FakeRemoteAgent,
     **args,
 ):
-    return tool_mod.TextEditorRemote(agent=agent, args=args)
+    return tool_mod.HostTextEditor(agent, args)
 
 
 def _create_code_execution_remote(
@@ -633,7 +729,7 @@ def _create_code_execution_remote(
     agent: _FakeRemoteAgent,
     **args,
 ):
-    return tool_mod.CodeExecutionRemote(agent=agent, args=args)
+    return tool_mod.HostExecution(agent, args)
 
 
 def _create_computer_use_remote(
@@ -663,7 +759,7 @@ def _register_remote_file_cli(
     )
 
 
-def test_ws_runtime_reassembles_chunked_file_op_results() -> None:
+def test_ws_runtime_reassembles_versioned_file_result_transfer() -> None:
     _install_fake_helpers()
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
@@ -671,16 +767,15 @@ def test_ws_runtime_reassembles_chunked_file_op_results() -> None:
     async def run_scenario() -> None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[dict[str, object]] = loop.create_future()
-        result = {
+        result: dict[str, object] = {
             "op_id": "op-large",
             "ok": True,
             "result": {
-                "content": "0123456789abcdef\n" * 5000,
-                "total_lines": 5000,
+                "content": "x" * (2 * 1024 * 1024),
+                "total_lines": 1,
             },
         }
         raw = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        chunks = [raw[index : index + 4096] for index in range(0, len(raw), 4096)]
         ws_runtime_mod.store_pending_file_op(
             "op-large",
             sid="sid-cli",
@@ -688,24 +783,38 @@ def test_ws_runtime_reassembles_chunked_file_op_results() -> None:
             loop=loop,
             context_id="ctx-1",
         )
-
-        for chunk_index in [1, 0, *range(2, len(chunks))]:
-            accepted = ws_runtime_mod.resolve_pending_file_op(
-                "op-large",
-                sid="sid-cli",
-                payload={
-                    "op_id": "op-large",
-                    "chunked": True,
-                    "chunk_index": chunk_index,
-                    "chunk_count": len(chunks),
-                    "encoding": "json+base64",
-                    "data": base64.b64encode(chunks[chunk_index]).decode("ascii"),
+        transfer_id = "transfer-large"
+        assert ws_runtime_mod.start_incoming_transfer(
+            "sid-cli",
+            {
+                "transfer_id": transfer_id,
+                "op_id": "op-large",
+                "kind": "connector_file_op_result",
+                "total_bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            },
+            max_bytes=50 * 1024 * 1024,
+        ) == ""
+        assert ws_runtime_mod._incoming_transfers[transfer_id].temp_path is not None
+        for index, offset in enumerate(range(0, len(raw), ws_runtime_mod.TRANSFER_CHUNK_BYTES)):
+            chunk = raw[offset : offset + ws_runtime_mod.TRANSFER_CHUNK_BYTES]
+            assert ws_runtime_mod.append_incoming_transfer(
+                "sid-cli",
+                {
+                    "transfer_id": transfer_id,
+                    "index": index,
+                    "data": base64.b64encode(chunk).decode("ascii"),
                 },
-            )
-            assert accepted is True
-            if chunk_index != len(chunks) - 1:
-                assert not future.done()
-
+            ) == ""
+        kind, assembled, error = ws_runtime_mod.finish_incoming_transfer(
+            "sid-cli",
+            {"transfer_id": transfer_id},
+        )
+        assert (kind, error) == ("connector_file_op_result", "")
+        assert assembled == result
+        assert ws_runtime_mod.resolve_pending_file_op(
+            "op-large", sid="sid-cli", payload=assembled
+        ) is True
         assert await asyncio.wait_for(future, timeout=1.0) == result
 
     asyncio.run(run_scenario())
@@ -801,6 +910,10 @@ def test_capabilities_advertise_current_ws_contract() -> None:
     assert payload["auth_required"] is False
     assert payload["websocket_namespace"] == "/ws"
     assert payload["websocket_handlers"] == ["plugins/_a0_connector/ws_connector"]
+    assert payload["capabilities"] == {
+        "ws_max_payload_bytes": 50 * 1024 * 1024,
+        "transfer_protocol": 1,
+    }
     assert {
         "pause",
         "nudge",
@@ -1006,7 +1119,8 @@ def test_browser_runtime_endpoint_updates_browser_plugin_config() -> None:
     assert payload["ok"] is True
     assert payload["runtime_backend"] == "host_required"
     assert payload["host_browser_profile_mode"] == "existing"
-    assert "Browser model-use settings" in payload["privacy_notice"]
+    assert "privacy_notice" not in payload
+    assert saved[0][3].pop("annotation_screenshots", False) is False
     assert saved == [
         (
             "_browser",
@@ -1016,16 +1130,17 @@ def test_browser_runtime_endpoint_updates_browser_plugin_config() -> None:
                 "extension_paths": [os.path.normpath("/tmp/ext")],
                 "default_homepage": "https://example.com",
                 "autofocus_active_page": False,
-                "browser_tab_scope": "per_context",
                 "max_open_tabs": 32,
+                "evaluate_timeout_seconds": 30.0,
                 "runtime_backend": "host_required",
-                "host_browser_privacy_policy": "warn",
                 "host_browser_profile_mode": "existing",
                 "host_browser_selection": "",
                 "proxy_server": "",
                 "proxy_bypass": "",
                 "proxy_username": "",
                 "proxy_password": "",
+                "keyboard_layout": "",
+                "keyboard_variant": "",
                 "model_preset": "Research",
             },
         )
@@ -1041,7 +1156,6 @@ def test_browser_runtime_endpoint_defaults_missing_profile_mode() -> None:
         "default_homepage": "https://example.com",
         "autofocus_active_page": False,
         "runtime_backend": "host_required",
-        "host_browser_privacy_policy": "warn",
         "model_preset": "Research",
     }
     _reload("plugins._a0_connector.api.v1.base")
@@ -1058,6 +1172,25 @@ def test_browser_runtime_endpoint_defaults_missing_profile_mode() -> None:
     assert payload["runtime_backend"] == "host_required"
     assert payload["host_browser_profile_mode"] == "existing"
     assert payload["host_browser_selection"] == ""
+
+
+def test_browser_runtime_round_trips_explicit_endpoint() -> None:
+    _install_fake_helpers()
+    plugins_mod = sys.modules["helpers.plugins"]
+    settings = {}
+    plugins_mod.get_plugin_config = lambda *args, **kwargs: settings
+    plugins_mod.save_plugin_config = lambda *args: settings.update(args[-1])
+    _reload("plugins._a0_connector.api.v1.base")
+    mod = _reload("plugins._a0_connector.api.v1.browser_runtime")
+    handler = mod.BrowserRuntime(None, None)
+    endpoint = "ws://[::1]:9222/devtools/browser/AbCd?token=X%2FY&mode=Exact"
+
+    for request in (
+        {"action": "set", "runtime_backend": "host", "browser_selection": endpoint},
+        {"action": "get"},
+    ):
+        result = asyncio.run(handler.process(request, object()))
+        assert result["host_browser_selection"] == endpoint
 
 
 def test_capabilities_reflect_core_login_requirement() -> None:
@@ -1451,10 +1584,20 @@ def test_ws_connector_hello_advertises_remote_exec_and_tree_features() -> None:
     )
     ws_connector_mod = _reload("plugins._a0_connector.api.ws_connector")
 
-    payload = asyncio.run(ws_connector_mod.WsConnector(None, None).process("connector_hello", {}, "sid-1"))
+    payload = asyncio.run(
+        ws_connector_mod.WsConnector(None, None).process(
+            "connector_hello",
+            {"capabilities": {"ws_max_payload_bytes": 16 * 1024 * 1024}},
+            "sid-1",
+        )
+    )
 
     assert payload["protocol"] == "a0-connector.v1"
     assert payload["agent_zero_version"] == "v1.18"
+    assert payload["capabilities"] == {
+        "ws_max_payload_bytes": 50 * 1024 * 1024,
+        "transfer_protocol": 1,
+    }
     assert "remote_file_tree" in payload["features"]
     assert "message_queue" in payload["features"]
     assert "code_execution_remote" in payload["features"]
@@ -1464,6 +1607,30 @@ def test_ws_connector_hello_advertises_remote_exec_and_tree_features() -> None:
     assert payload["exec_config"]["output_timeouts"]["max_exec_timeout"] == 120
     assert payload["exec_config"]["prompt_patterns"] == ["PS .+> ?$"]
     assert payload["exec_config"]["dialog_patterns"] == ["yes/no"]
+    assert payload["remote_tree_config"] == dict(max_depth=5, max_files=20, max_folders=20, max_lines=250)
+    ws_runtime_mod = importlib.import_module("plugins._a0_connector.helpers.ws_runtime")
+    assert ws_runtime_mod.ws_max_payload_bytes_for_sid("sid-1") == 16 * 1024 * 1024
+
+
+def test_remote_tree_ack_refreshes_instance_limits_without_reconnecting() -> None:
+    _install_fake_helpers()
+    config = dict(workdir_max_depth=3, workdir_max_files=10, workdir_max_folders=12, workdir_max_lines=99)
+    sys.modules["helpers.settings"].get_settings = lambda: config
+    ws_connector_mod = _reload("plugins._a0_connector.api.ws_connector")
+    handler = ws_connector_mod.WsConnector(None, None)
+    hello = asyncio.run(handler.process("connector_hello", {}, "sid-1"))
+    assert hello["remote_tree_config"] == dict(max_depth=3, max_files=10, max_folders=12, max_lines=99)
+
+    config.update(remote_tree_inherit=False, remote_tree_max_lines=0)
+    ack = asyncio.run(handler.process(
+        "connector_remote_tree_update", {"tree": "/workspace", "tree_hash": "hash", "root_path": "/workspace"}, "sid-1",
+    ))
+    assert ack["remote_tree_config"]["max_lines"] == 0
+    config["remote_tree_inherit"] = True
+    ack = asyncio.run(handler.process(
+        "connector_remote_tree_update", {"tree": "/workspace", "tree_hash": "hash", "root_path": "/workspace"}, "sid-1",
+    ))
+    assert ack["remote_tree_config"]["max_lines"] == 99
 
 
 def test_plugin_root_resolution_prefers_a0_connector_plugin_root_env(
@@ -1721,6 +1888,8 @@ def test_ws_connector_stores_remote_tool_metadata_from_hello() -> None:
     remote_files = ws_runtime_mod.remote_file_metadata_for_sid("sid-cli")
     remote_exec = ws_runtime_mod.remote_exec_metadata_for_sid("sid-cli")
     assert remote_files == {
+        "file_browser": False,
+        "root_path": "",
         "enabled": True,
         "write_enabled": False,
         "mode": "read_only",
@@ -1851,136 +2020,6 @@ def test_remote_file_structure_is_injected_as_extras_not_system_prompt() -> None
     assert "pyproject.toml" in remote_tree_prompt
 
 
-def _install_fake_extension_helper() -> None:
-    extension_mod = types.ModuleType("helpers.extension")
-
-    class Extension:
-        def __init__(self, agent=None, **kwargs) -> None:
-            self.agent = agent
-            self.kwargs = kwargs
-
-    extension_mod.Extension = Extension
-    sys.modules["helpers.extension"] = extension_mod
-    sys.modules["helpers"].extension = extension_mod
-
-
-def _load_remote_tool_stubs_extension():
-    _install_fake_extension_helper()
-    return _reload(
-        "plugins._a0_connector.extensions.python._functions._11_tools_prompt."
-        "build_prompt.end._70_include_remote_tool_stubs"
-    )
-
-
-def test_legacy_remote_tool_stubs_gate_is_noop_when_cli_capabilities_are_available() -> None:
-    _install_fake_helpers()
-    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
-    _reset_ws_runtime_state(ws_runtime_mod)
-    include_mod = _load_remote_tool_stubs_extension()
-
-    sid = "sid-all-remote-tools"
-    context_id = "ctx-all-remote-tools"
-    ws_runtime_mod.register_sid(sid)
-    ws_runtime_mod.subscribe_sid_to_context(sid, context_id)
-    ws_runtime_mod.store_sid_remote_file_metadata(
-        sid,
-        {"enabled": True, "write_enabled": True, "mode": "read_write"},
-    )
-    ws_runtime_mod.store_sid_remote_exec_metadata(sid, {"enabled": True})
-    ws_runtime_mod.store_sid_computer_use_metadata(
-        sid,
-        {
-            "supported": True,
-            "enabled": True,
-            "trust_mode": "allow",
-            "backend_id": "wayland",
-            "backend_family": "linux",
-            "features": ["inline-png-capture", "pointer-injection"],
-        },
-    )
-
-    class FakeContext:
-        id = context_id
-
-    class FakeAgent:
-        context = FakeContext()
-
-        def read_prompt(self, file: str, **kwargs) -> str:
-            raise AssertionError(f"read_prompt should not be called, got {file!r}")
-
-    data = {"result": "## available tools\nbase_tool"}
-    include_mod.IncludeRemoteToolStubs(agent=FakeAgent()).execute(data=data)
-
-    assert data["result"] == "## available tools\nbase_tool"
-
-
-def test_legacy_remote_tool_stubs_gate_is_noop_for_read_only_file_access() -> None:
-    _install_fake_helpers()
-    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
-    _reset_ws_runtime_state(ws_runtime_mod)
-    include_mod = _load_remote_tool_stubs_extension()
-
-    sid = "sid-read-only"
-    context_id = "ctx-read-only"
-    ws_runtime_mod.register_sid(sid)
-    ws_runtime_mod.subscribe_sid_to_context(sid, context_id)
-    ws_runtime_mod.store_sid_remote_file_metadata(
-        sid,
-        {"enabled": True, "write_enabled": False, "mode": "read_only"},
-    )
-    ws_runtime_mod.store_sid_remote_exec_metadata(sid, {"enabled": True})
-
-    class FakeContext:
-        id = context_id
-
-    class FakeAgent:
-        context = FakeContext()
-
-        def read_prompt(self, file: str, **kwargs) -> str:
-            raise AssertionError(f"read_prompt should not be called, got {file!r}")
-
-    data = {"result": "## available tools\nbase_tool"}
-    include_mod.IncludeRemoteToolStubs(agent=FakeAgent()).execute(data=data)
-
-    assert data["result"] == "## available tools\nbase_tool"
-
-
-def test_remote_tool_stubs_are_not_injected_without_enabled_cli_capabilities() -> None:
-    _install_fake_helpers()
-    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
-    _reset_ws_runtime_state(ws_runtime_mod)
-    include_mod = _load_remote_tool_stubs_extension()
-
-    sid = "sid-disabled"
-    context_id = "ctx-disabled"
-    ws_runtime_mod.register_sid(sid)
-    ws_runtime_mod.subscribe_sid_to_context(sid, context_id)
-    ws_runtime_mod.store_sid_remote_file_metadata(sid, {"enabled": False})
-    ws_runtime_mod.store_sid_remote_exec_metadata(sid, {"enabled": False})
-    ws_runtime_mod.store_sid_computer_use_metadata(
-        sid,
-        {
-            "supported": True,
-            "enabled": False,
-            "trust_mode": "allow",
-        },
-    )
-
-    class FakeContext:
-        id = context_id
-
-    class FakeAgent:
-        context = FakeContext()
-
-        def read_prompt(self, file: str, **kwargs) -> str:
-            raise AssertionError(f"read_prompt should not be called, got {file!r}")
-
-    data = {"result": "## available tools\nbase_tool"}
-    include_mod.IncludeRemoteToolStubs(agent=FakeAgent()).execute(data=data)
-
-    assert data["result"] == "## available tools\nbase_tool"
-
-
 def test_select_remote_exec_target_sid_ignores_disabled_clients() -> None:
     _install_fake_helpers()
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
@@ -2022,11 +2061,83 @@ def test_select_remote_exec_target_sid_requires_write_enabled_for_mutating_runti
     )
 
 
+@pytest.mark.parametrize("mode", ["disconnected", "disabled", "read_only", "allowed"])
+@pytest.mark.parametrize("code", ["yes", ""])
+def test_host_terminal_input_uses_execution_gates(mode: str, code: str) -> None:
+    manager, ws_runtime, tool_mod = _load_code_execution_remote_tool(
+        exec_handler=lambda payload: {"op_id": payload["op_id"], "ok": True, "result": {"output": "replied"}}
+    )
+    agent = _FakeRemoteAgent()
+    if mode != "disconnected":
+        ws_runtime.register_sid("sid-cli")
+        ws_runtime.subscribe_sid_to_context("sid-cli", agent.context.id)
+        ws_runtime.store_sid_remote_exec_metadata("sid-cli", {"enabled": mode != "disabled"})
+        ws_runtime.store_sid_remote_file_metadata("sid-cli", {"enabled": True, "write_enabled": mode == "allowed"})
+    result = asyncio.run(tool_mod.HostExecution(
+        agent, {"runtime": "terminal", "code": code, "session": 3}, allow_running=True,
+    ).execute())
+    if mode == "allowed":
+        assert result.message == "replied"
+        payload = manager.calls[0]["payload"]
+        assert (payload["runtime"], payload["code"], payload["session"], payload["allow_running"]) == ("terminal", code, 3, True)
+        assert "keyboard" not in payload
+    else:
+        assert manager.calls == []
+        assert {"disconnected": "no CLI client", "disabled": "press F4", "read_only": "Press F3"}[mode] in result.message
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses POSIX shell quoting")
+def test_host_terminal_input_reaches_real_program(tmp_path: Path, monkeypatch) -> None:
+    import shlex
+    from agent_zero_cli.remote_exec import RemoteExecManager
+
+    async def check():
+        remote = RemoteExecManager(cwd=str(tmp_path), poll_interval=0.01)
+        _, ws_runtime, tool_mod = _load_code_execution_remote_tool(exec_handler=remote.handle_exec_op)
+        agent = _FakeRemoteAgent()
+        ws_runtime.register_sid("sid-cli")
+        ws_runtime.subscribe_sid_to_context("sid-cli", agent.context.id)
+        ws_runtime.store_sid_remote_exec_metadata("sid-cli", {"enabled": True})
+        ws_runtime.store_sid_remote_file_metadata("sid-cli", {"enabled": True, "write_enabled": True})
+        timeouts = {"first_output_timeout": 1, "between_output_timeout": 1, "max_exec_timeout": 5, "dialog_timeout": 0}
+        monkeypatch.setattr(tool_mod, "build_exec_config", lambda **_: {"code_exec_timeouts": timeouts})
+        code = 'print("REPLY=" + input("Continue? "), flush=True)'
+        try:
+            started = await _create_code_execution_remote(
+                tool_mod, agent, runtime="terminal", code=f"{shlex.quote(sys.executable)} -u -c {shlex.quote(code)}"
+            ).execute()
+            assert "Continue?" in started.message
+            result = await tool_mod.HostExecution(
+                agent, {"runtime": "terminal", "code": "yes", "session": 0}, allow_running=True,
+            ).execute()
+            assert "REPLY=yes" in result.message
+        finally:
+            await remote.close()
+
+    asyncio.run(check())
+
+
+def test_code_execution_remote_rejects_removed_input_and_ignores_model_allow_running() -> None:
+    manager, ws_runtime, tool_mod = _load_code_execution_remote_tool(
+        exec_handler=lambda payload: {"op_id": payload["op_id"], "ok": True, "result": {"output": "ok"}}
+    )
+    agent = _FakeRemoteAgent()
+    rejected = asyncio.run(_create_code_execution_remote(tool_mod, agent, runtime="input", keyboard="yes").execute())
+    assert "runtime is required" in rejected.message
+    assert manager.calls == []
+    ws_runtime.register_sid("sid-cli")
+    ws_runtime.subscribe_sid_to_context("sid-cli", agent.context.id)
+    ws_runtime.store_sid_remote_exec_metadata("sid-cli", {"enabled": True})
+    ws_runtime.store_sid_remote_file_metadata("sid-cli", {"enabled": True, "write_enabled": True})
+    asyncio.run(_create_code_execution_remote(tool_mod, agent, runtime="terminal", code="pwd", allow_running=True).execute())
+    assert "allow_running" not in manager.calls[0]["payload"]
+
+
 def test_code_execution_remote_rejects_mutating_runtime_when_only_read_only_cli_is_subscribed() -> None:
     _install_fake_helpers()
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
-    tool_mod = _reload("plugins._a0_connector.tools.code_execution_remote")
+    tool_mod = _reload("plugins._a0_connector.helpers.host_execution")
     agent = _FakeRemoteAgent()
 
     ws_runtime_mod.register_sid("sid-cli")
@@ -2239,7 +2350,7 @@ def test_select_remote_file_target_sid_requires_write_enabled_for_writes() -> No
     )
 
 
-def test_ws_connector_chunked_file_result_resolves_pending_future() -> None:
+def test_ws_connector_reassembles_32_mib_transfer_into_pending_file_future() -> None:
     _install_fake_helpers()
     ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
     _reset_ws_runtime_state(ws_runtime_mod)
@@ -2253,10 +2364,10 @@ def test_ws_connector_chunked_file_result_resolves_pending_future() -> None:
         result = {
             "op_id": "file-1",
             "ok": True,
-            "result": {"content": "large\n" * 5000, "total_lines": 5000},
+            "result": {"content": "x" * (32 * 1024 * 1024), "total_lines": 1},
         }
         raw = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        chunks = [raw[index : index + 4096] for index in range(0, len(raw), 4096)]
+        transfer_id = "file-transfer"
 
         ws_runtime_mod.register_sid(sid)
         ws_runtime_mod.store_pending_file_op(
@@ -2266,24 +2377,445 @@ def test_ws_connector_chunked_file_result_resolves_pending_future() -> None:
             loop=loop,
             context_id="ctx-1",
         )
-
-        for chunk_index, chunk in enumerate(chunks):
-            response = handler._handle_file_op_result(
+        response = await handler.process(
+            "connector_transfer_start",
+            {
+                "transfer_id": transfer_id,
+                "op_id": "file-1",
+                "kind": "connector_file_op_result",
+                "total_bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            },
+            sid,
+        )
+        assert response == {"transfer_id": transfer_id, "accepted": True}
+        for index, offset in enumerate(range(0, len(raw), ws_runtime_mod.TRANSFER_CHUNK_BYTES)):
+            chunk = raw[offset : offset + ws_runtime_mod.TRANSFER_CHUNK_BYTES]
+            response = await handler.process(
+                "connector_transfer_chunk",
                 {
-                    "op_id": "file-1",
-                    "chunked": True,
-                    "chunk_index": chunk_index,
-                    "chunk_count": len(chunks),
-                    "encoding": "json+base64",
+                    "transfer_id": transfer_id,
+                    "index": index,
                     "data": base64.b64encode(chunk).decode("ascii"),
                 },
                 sid,
             )
-            assert response == {"op_id": "file-1", "accepted": True}
-            if chunk_index != len(chunks) - 1:
-                assert not future.done()
+            assert response == {"transfer_id": transfer_id, "accepted": True}
+            assert not future.done()
+        response = await handler.process(
+            "connector_transfer_end",
+            {"transfer_id": transfer_id},
+            sid,
+        )
 
+        assert response == {
+            "transfer_id": transfer_id,
+            "accepted": True,
+            "kind": "connector_file_op_result",
+        }
         assert await asyncio.wait_for(future, timeout=0.25) == result
+
+    asyncio.run(_scenario())
+
+
+def test_core_sends_32_mib_request_as_transfer_frames() -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+
+    class RecordingManager:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def emit_to(
+            self,
+            namespace: str,
+            sid: str,
+            event: str,
+            payload: dict[str, object],
+            **kwargs: object,
+        ) -> None:
+            del namespace, sid, kwargs
+            self.calls.append((event, payload))
+
+    async def _scenario() -> None:
+        sid = "sid-transfer-v1"
+        manager = RecordingManager()
+        payload = {
+            "op_id": "browser-32",
+            "action": "synthetic_transfer_test",
+            "padding": "x" * (32 * 1024 * 1024),
+        }
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ws_runtime_mod.register_sid(sid)
+        ws_runtime_mod.store_sid_connector_capabilities(
+            sid,
+            {
+                "ws_max_payload_bytes": 50 * 1024 * 1024,
+                "transfer_protocol": ws_runtime_mod.TRANSFER_PROTOCOL_VERSION,
+            },
+        )
+
+        await ws_runtime_mod.emit_connector_event(
+            sid,
+            "connector_browser_op",
+            payload,
+            handler_id="plugins/_a0_connector/ws_connector",
+            manager=manager,
+        )
+
+        assert manager.calls[0][0] == "connector_transfer_start"
+        assert manager.calls[-1][0] == "connector_transfer_end"
+        start = manager.calls[0][1]
+        chunks = [frame for event, frame in manager.calls if event == "connector_transfer_chunk"]
+        assert start["kind"] == "connector_browser_op"
+        assert start["total_bytes"] == len(raw)
+        assert [chunk["index"] for chunk in chunks] == list(range(len(chunks)))
+        assembled = b"".join(
+            base64.b64decode(str(chunk["data"]).encode("ascii")) for chunk in chunks
+        )
+        assert assembled == raw
+        assert start["sha256"] == hashlib.sha256(assembled).hexdigest()
+        assert sid in ws_runtime_mod._sid_contexts
+
+    asyncio.run(_scenario())
+
+
+@pytest.mark.parametrize("fault", ["corrupt_hash", "short_chunk", "oversized"])
+def test_core_rejects_faulty_transfer_without_disconnect(fault: str) -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+    ws_connector_mod = _reload("plugins._a0_connector.api.ws_connector")
+    handler = ws_connector_mod.WsConnector(None, None)
+
+    async def _scenario() -> None:
+        sid = f"sid-{fault}"
+        op_id = f"file-{fault}"
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        payload = {"op_id": op_id, "ok": True, "result": {"content": "payload"}}
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        total_bytes = len(raw) + (1 if fault == "short_chunk" else 0)
+        if fault == "oversized":
+            total_bytes = 50 * 1024 * 1024 + 1
+        digest = "0" * 64 if fault == "corrupt_hash" else hashlib.sha256(raw).hexdigest()
+        transfer_id = f"transfer-{fault}"
+        ws_runtime_mod.register_sid(sid)
+        ws_runtime_mod.store_pending_file_op(
+            op_id,
+            sid=sid,
+            future=future,
+            loop=loop,
+            context_id="ctx-1",
+        )
+
+        response = await handler.process(
+            "connector_transfer_start",
+            {
+                "transfer_id": transfer_id,
+                "op_id": op_id,
+                "kind": "connector_file_op_result",
+                "total_bytes": total_bytes,
+                "sha256": digest,
+            },
+            sid,
+        )
+        if fault != "oversized":
+            assert response["accepted"] is True
+            response = await handler.process(
+                "connector_transfer_chunk",
+                {
+                    "transfer_id": transfer_id,
+                    "index": 0,
+                    "data": base64.b64encode(raw).decode("ascii"),
+                },
+                sid,
+            )
+            if fault == "corrupt_hash":
+                assert response["accepted"] is True
+                response = await handler.process(
+                    "connector_transfer_end",
+                    {"transfer_id": transfer_id},
+                    sid,
+                )
+
+        assert response["accepted"] is False
+        assert response["error"]
+        result = await asyncio.wait_for(future, timeout=0.25)
+        assert result["ok"] is False
+        assert result["error"]
+        assert transfer_id not in ws_runtime_mod._incoming_transfers
+        assert sid in ws_runtime_mod._sid_contexts
+
+    asyncio.run(_scenario())
+
+
+def test_core_transfer_concurrency_cap_and_idle_cleanup() -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+    sid = "sid-idle"
+    ws_runtime_mod.register_sid(sid)
+    empty_digest = hashlib.sha256(b"").hexdigest()
+    for index in range(ws_runtime_mod.MAX_INCOMING_TRANSFERS_PER_SID):
+        error = ws_runtime_mod.start_incoming_transfer(
+            sid,
+            {
+                "transfer_id": f"idle-{index}",
+                "op_id": f"file-{index}",
+                "kind": "connector_file_op_result",
+                "total_bytes": 0,
+                "sha256": empty_digest,
+            },
+            max_bytes=50 * 1024 * 1024,
+        )
+        assert error == ""
+    assert (
+        ws_runtime_mod.start_incoming_transfer(
+            sid,
+            {
+                "transfer_id": "too-many",
+                "op_id": "file-too-many",
+                "kind": "connector_file_op_result",
+                "total_bytes": 0,
+                "sha256": empty_digest,
+            },
+            max_bytes=50 * 1024 * 1024,
+        )
+        == "too many concurrent transfers"
+    )
+
+    with ws_runtime_mod._state_lock:
+        for transfer in ws_runtime_mod._incoming_transfers.values():
+            transfer.updated_at -= ws_runtime_mod.TRANSFER_IDLE_TIMEOUT_SECONDS + 1
+    for index in range(ws_runtime_mod.MAX_INCOMING_TRANSFERS_PER_SID):
+        ws_runtime_mod._expire_incoming_transfer(f"idle-{index}")
+
+    assert ws_runtime_mod._incoming_transfers == {}
+    assert sid in ws_runtime_mod._sid_contexts
+
+
+def test_core_context_cancellation_aborts_both_directions_and_frees_spool() -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+
+    class BlockingManager:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def emit_to(
+            self,
+            namespace: str,
+            sid: str,
+            event: str,
+            payload: dict[str, object],
+            **kwargs: object,
+        ) -> None:
+            del namespace, sid, kwargs
+            self.calls.append((event, payload))
+            if event == "connector_transfer_start":
+                self.started.set()
+                await self.release.wait()
+
+    async def _scenario() -> None:
+        sid = "sid-cancel"
+        context_id = "ctx-cancel"
+        loop = asyncio.get_running_loop()
+        incoming_future = loop.create_future()
+        outgoing_future = loop.create_future()
+        manager = BlockingManager()
+        ws_runtime_mod.register_sid(sid)
+        ws_runtime_mod.store_sid_connector_capabilities(
+            sid,
+            {
+                "ws_max_payload_bytes": 50 * 1024 * 1024,
+                "transfer_protocol": ws_runtime_mod.TRANSFER_PROTOCOL_VERSION,
+            },
+        )
+        ws_runtime_mod.store_pending_file_op(
+            "file-in",
+            sid=sid,
+            future=incoming_future,
+            loop=loop,
+            context_id=context_id,
+        )
+        assert ws_runtime_mod.start_incoming_transfer(
+            sid,
+            {
+                "transfer_id": "incoming-cancel",
+                "op_id": "file-in",
+                "kind": "connector_file_op_result",
+                "total_bytes": 2 * 1024 * 1024,
+                "sha256": "0" * 64,
+            },
+            max_bytes=50 * 1024 * 1024,
+        ) == ""
+        spool_path = ws_runtime_mod._incoming_transfers["incoming-cancel"].temp_path
+        assert spool_path is not None and spool_path.exists()
+
+        ws_runtime_mod.store_pending_browser_op(
+            "browser-out",
+            sid=sid,
+            future=outgoing_future,
+            loop=loop,
+            context_id=context_id,
+        )
+        send_task = asyncio.create_task(
+            ws_runtime_mod.emit_connector_event(
+                sid,
+                "connector_browser_op",
+                {
+                    "op_id": "browser-out",
+                    "context_id": context_id,
+                    "padding": "x" * (2 * 1024 * 1024),
+                },
+                handler_id="plugins/_a0_connector/api/ws_connector",
+                manager=manager,
+            )
+        )
+        await manager.started.wait()
+
+        assert await ws_runtime_mod.abort_transfers_for_context(
+            context_id,
+            reason="chat paused during transfer",
+            manager=manager,
+        ) == 2
+        assert ws_runtime_mod._incoming_transfers == {}
+        assert ws_runtime_mod._outgoing_transfers == {}
+        assert not spool_path.exists()
+        await asyncio.sleep(0)
+        assert (await incoming_future)["ok"] is False
+        assert (await outgoing_future)["ok"] is False
+        assert [event for event, _payload in manager.calls].count("connector_transfer_abort") == 2
+
+        manager.release.set()
+        await send_task
+        assert not any(
+            event in {"connector_transfer_chunk", "connector_transfer_end"}
+            for event, _payload in manager.calls
+        )
+
+    asyncio.run(_scenario())
+
+
+def test_core_disconnect_drops_all_sid_transfer_state() -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+    sid = "sid-disconnect-transfer"
+    ws_runtime_mod.register_sid(sid)
+    assert ws_runtime_mod.start_incoming_transfer(
+        sid,
+        {
+            "transfer_id": "incoming-disconnect",
+            "op_id": "file-disconnect",
+            "kind": "connector_file_op_result",
+            "total_bytes": 2 * 1024 * 1024,
+            "sha256": "0" * 64,
+        },
+        max_bytes=50 * 1024 * 1024,
+    ) == ""
+    spool_path = ws_runtime_mod._incoming_transfers["incoming-disconnect"].temp_path
+    outgoing = ws_runtime_mod.OutgoingTransfer(
+        transfer_id="outgoing-disconnect",
+        sid=sid,
+        kind="connector_browser_op",
+        op_id="browser-disconnect",
+        context_id="ctx-1",
+    )
+    with ws_runtime_mod._state_lock:
+        ws_runtime_mod._outgoing_transfers[outgoing.transfer_id] = outgoing
+
+    ws_runtime_mod.unregister_sid(sid)
+
+    assert ws_runtime_mod._incoming_transfers == {}
+    assert ws_runtime_mod._outgoing_transfers == {}
+    assert spool_path is not None and not spool_path.exists()
+    assert outgoing.cancel_reason == "connector disconnected during transfer"
+
+
+def test_new_core_rejects_large_request_for_peer_without_transfer_protocol() -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+
+    class RecordingManager:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def emit_to(
+            self,
+            namespace: str,
+            sid: str,
+            event: str,
+            payload: dict[str, object],
+            **kwargs: object,
+        ) -> None:
+            del namespace, sid, kwargs
+            self.calls.append((event, payload))
+
+    async def _scenario() -> None:
+        sid = "sid-legacy-cli"
+        manager = RecordingManager()
+        ws_runtime_mod.register_sid(sid)
+        ws_runtime_mod.store_sid_connector_capabilities(
+            sid,
+            {"ws_max_payload_bytes": 50 * 1024 * 1024},
+        )
+
+        with pytest.raises(ws_runtime_mod.WsPayloadTooLargeError):
+            await ws_runtime_mod.emit_connector_event(
+                sid,
+                "connector_browser_op",
+                {"op_id": "legacy-cli", "padding": "x" * (2 * 1024 * 1024)},
+                handler_id="plugins/_a0_connector/ws_connector",
+                manager=manager,
+            )
+
+        assert manager.calls == []
+        assert sid in ws_runtime_mod._sid_contexts
+
+    asyncio.run(_scenario())
+
+
+def test_new_core_rejects_legacy_chunked_file_result_as_one_error() -> None:
+    _install_fake_helpers()
+    ws_runtime_mod = _reload("plugins._a0_connector.helpers.ws_runtime")
+    _reset_ws_runtime_state(ws_runtime_mod)
+
+    async def _scenario() -> None:
+        sid = "sid-old-cli"
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        ws_runtime_mod.register_sid(sid)
+        ws_runtime_mod.store_pending_file_op(
+            "legacy-file",
+            sid=sid,
+            future=future,
+            loop=loop,
+            context_id="ctx-1",
+        )
+
+        assert ws_runtime_mod.resolve_pending_file_op(
+            "legacy-file",
+            sid=sid,
+            payload={
+                "op_id": "legacy-file",
+                "ok": True,
+                "chunked": True,
+                "chunk_index": 0,
+                "chunk_count": 2,
+                "content_chunk": "partial",
+            },
+        )
+        result = await asyncio.wait_for(future, timeout=0.25)
+        assert result["ok"] is False
+        assert "transfer_protocol=1" in result["error"]
+        assert sid in ws_runtime_mod._sid_contexts
 
     asyncio.run(_scenario())
 
@@ -2880,6 +3412,127 @@ def test_computer_use_remote_capture_missing_path_returns_tool_message() -> None
     assert agent.history_messages == []
 
 
+@pytest.mark.parametrize("backend_id,family", [("wayland", "linux"), ("macos", "macos"), ("windows", "windows")])
+@pytest.mark.parametrize("action", ["list_windows", "capture", "type"])
+def test_computer_use_remote_first_action_starts_context_once(
+    backend_id: str, family: str, action: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_zero_cli import computer_use as manager_mod
+    from agent_zero_cli.computer_use_backend import ComputerUseBackendSelection, ComputerUseBackendSpec
+    from agent_zero_cli.config import CLIConfig
+
+    spec = ComputerUseBackendSpec(
+        backend_id=backend_id, backend_family=family, priority=1, detect=lambda: True,
+        features=("native-window-list",), interpreter_strategy="current_python",
+        helper_target="unused", trust_mode_support=("allow",), support_reason=lambda: "available",
+    )
+    manager = manager_mod.ComputerUseManager(
+        CLIConfig(computer_use_enabled=True, computer_use_trust_mode="allow",
+                  computer_use_restore_token="123e4567-e89b-12d3-a456-426614174000"),
+        persist_enabled=False,
+        backend_selection=ComputerUseBackendSelection(spec=spec, supported=True, support_reason="available"),
+    )
+    monkeypatch.setattr(manager_mod, "HOST_ARTIFACT_ROOT", tmp_path / "captures")
+    helper_calls = []
+
+    async def helper(session, request):
+        helper_calls.append(dict(request))
+        return {"ok": True, "result": {
+            "active": True, "session_id": f"session-{session.context_id}", "width": 1, "height": 1,
+            "windows": [], "text": request.get("text", ""),
+            "artifact": {"mime_type": "image/png", "encoding": "base64", "data": _PNG_1X1_BASE64},
+        }}
+
+    monkeypatch.setattr(manager, "_helper_request", helper)
+    ws, runtime, tool_mod = _load_computer_use_remote_tool(computer_use_handler=manager.handle_op)
+    monkeypatch.setattr(tool_mod.asyncio, "sleep", _no_sleep)
+    runtime.register_sid("sid-cli")
+    runtime.store_sid_computer_use_metadata("sid-cli", manager.hello_metadata())
+
+    async def run():
+        for context_id in ("ctx-1", "ctx-2"):
+            agent = _FakeRemoteAgent(context_id=context_id)
+            runtime.subscribe_sid_to_context("sid-cli", context_id)
+            args = {"action": action, "text": "literal test", "window_id": "window-1"}
+            first = await _create_computer_use_remote(tool_mod, agent, **args).execute()
+            assert f"session_id=session-{context_id}" in first.message
+            assert f"backend={backend_id}/{family}" in first.message
+            assert f"host-computer-use-{family}" in first.message
+            if action in {"capture", "type"}:
+                assert first.additional["raw_content"]
+            second = await _create_computer_use_remote(tool_mod, agent, **args).execute()
+            assert "Computer-use session started" not in second.message
+            assert manager._sessions[context_id].active
+        for context_id in ("ctx-1", "ctx-2"):
+            calls = [call["payload"] for call in ws.calls if call["payload"]["context_id"] == context_id]
+            assert [call["action"] for call in calls[:3]] == [action, "start_session", action]
+            assert calls[2]["session_id"] == f"session-{context_id}"
+            starts = [call for call in helper_calls if call["context_id"] == context_id and call["action"] == "start_session"]
+            assert len(starts) == 1
+            assert starts[0]["allow_prompt"] is False
+            if action == "type":
+                assert sum(call["action"] == "type" and call["context_id"] == context_id for call in helper_calls) == 2
+        assert len({call["payload"]["op_id"] for call in ws.calls}) == len(ws.calls)
+        assert {call["sid"] for call in ws.calls} == {"sid-cli"}
+        agent = _FakeRemoteAgent()
+        await _create_computer_use_remote(tool_mod, agent, action="stop_session").execute()
+        assert not manager._sessions["ctx-1"].active
+        assert manager._sessions["ctx-2"].active
+        await _create_computer_use_remote(tool_mod, agent, action="status").execute()
+        assert not manager._sessions["ctx-1"].active
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action,code,session_id", [
+    ("capture", "COMPUTER_USE_APPROVAL_REQUIRED", ""),
+    ("capture", "COMPUTER_USE_REARM_REQUIRED", ""),
+    ("capture", "COMPUTER_USE_DISABLED", ""),
+    ("type", "COMPUTER_USE_SESSION_MISMATCH", ""),
+    ("type", "COMPUTER_USE_TARGET_NOT_FOCUSED", ""),
+    ("capture", "COMPUTER_USE_SESSION_REQUIRED", "stale-session"),
+    ("status", "COMPUTER_USE_SESSION_REQUIRED", ""),
+    ("stop_session", "COMPUTER_USE_SESSION_REQUIRED", ""),
+    ("start_session", "COMPUTER_USE_SESSION_REQUIRED", ""),
+])
+def test_computer_use_remote_does_not_restart_after_other_errors(action, code, session_id):
+    ws, runtime, tool_mod = _load_computer_use_remote_tool(
+        computer_use_handler=lambda payload: {"ok": False, "code": code, "error": code}
+    )
+    runtime.register_sid("sid-cli")
+    runtime.subscribe_sid_to_context("sid-cli", "ctx-1")
+    runtime.store_sid_computer_use_metadata("sid-cli", {"supported": True, "enabled": True})
+    response = asyncio.run(_create_computer_use_remote(
+        tool_mod, _FakeRemoteAgent(), action=action, session_id=session_id, text="test",
+    ).execute())
+    assert "REARM_REQUIRED" in response.message if "APPROVAL" in code else code in response.message
+    assert [call["payload"]["action"] for call in ws.calls] == [action]
+
+
+@pytest.mark.parametrize("start_error", ["COMPUTER_USE_APPROVAL_REQUIRED", "COMPUTER_USE_REARM_REQUIRED", "COMPUTER_USE_DISABLED", "missing_id", ""])
+def test_computer_use_remote_automatic_start_is_bounded(start_error):
+    def handler(payload):
+        if payload["action"] == "start_session":
+            if start_error and start_error != "missing_id":
+                return {"ok": False, "code": start_error, "error": start_error}
+            return {"ok": True, "result": {} if start_error else {"session_id": "sess-1"}}
+        return {"ok": False, "code": "COMPUTER_USE_SESSION_REQUIRED"}
+
+    ws, runtime, tool_mod = _load_computer_use_remote_tool(computer_use_handler=handler)
+    runtime.register_sid("sid-cli")
+    runtime.subscribe_sid_to_context("sid-cli", "ctx-1")
+    runtime.store_sid_computer_use_metadata("sid-cli", {"supported": True, "enabled": True})
+    response = asyncio.run(_create_computer_use_remote(tool_mod, _FakeRemoteAgent(), action="capture").execute())
+    expected = ["capture", "start_session"] + ([] if start_error else ["capture"])
+    assert [call["payload"]["action"] for call in ws.calls] == expected
+    if start_error == "missing_id":
+        assert "without returning a session_id" in response.message
+    elif start_error:
+        assert "REARM_REQUIRED" in response.message if "APPROVAL" in start_error else start_error in response.message
+    else:
+        assert "COMPUTER_USE_SESSION_REQUIRED" in response.message
+
+
 def test_computer_use_remote_start_session_auto_refreshes_screen(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3457,6 +4110,63 @@ def test_text_editor_remote_patch_requires_prior_read(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "line-1\nline-2\n"
 
 
+@pytest.mark.parametrize(
+    ("action", "args_key"),
+    [("write", "content"), ("patch", "patch_text")],
+)
+def test_text_editor_remote_preflights_oversized_modifications_before_ws(
+    action: str,
+    args_key: str,
+) -> None:
+    def unexpected_file_op(_payload):
+        raise AssertionError("oversized operation reached the CLI")
+
+    shared_ws_manager, ws_runtime_mod, tool_mod = _load_text_editor_remote_tool(
+        file_op_handler=unexpected_file_op
+    )
+    agent = _FakeRemoteAgent()
+    _register_remote_file_cli(ws_runtime_mod, "sid-cli", agent.context.id)
+
+    response = asyncio.run(
+        _create_text_editor_remote(
+            tool_mod,
+            agent,
+            action=action,
+            path="large.txt",
+            **{args_key: "x" * (tool_mod.REMOTE_FILE_TEXT_MAX_BYTES + 1)},
+        ).execute()
+    )
+
+    assert "limits write and patch content" in response.message
+    assert "HTTP bulk transfer" in response.message
+    assert shared_ws_manager.calls == []
+
+
+def test_text_editor_remote_exposes_bounded_read_continuation(tmp_path: Path) -> None:
+    target = tmp_path / "many-lines.txt"
+    target.write_text("line\n" * 2001, encoding="utf-8")
+    utility = RemoteFileUtility(scan_root=str(tmp_path))
+    shared_ws_manager, ws_runtime_mod, tool_mod = _load_text_editor_remote_tool(
+        file_op_handler=utility.handle_file_op
+    )
+    agent = _FakeRemoteAgent()
+    _register_remote_file_cli(ws_runtime_mod, "sid-cli", agent.context.id)
+
+    response = asyncio.run(
+        _create_text_editor_remote(
+            tool_mod,
+            agent,
+            action="read",
+            path=str(target),
+        ).execute()
+    )
+
+    assert "Remote text read truncated by max_lines" in response.message
+    assert "Continue with line_from=2001" in response.message
+    assert "HTTP bulk transfer" in response.message
+    assert shared_ws_manager.ops == ["read"]
+
+
 def test_text_editor_remote_context_patch_does_not_require_prior_read(tmp_path: Path) -> None:
     target = tmp_path / "sample.txt"
     target.write_text("line-1\nline-2\nline-3\n", encoding="utf-8")
@@ -3711,6 +4421,6 @@ def test_text_editor_remote_requires_cli_stat_support_for_fresh_patching(tmp_pat
         ).execute()
     )
 
-    assert "Upgrade the CLI" in response.message
+    assert "could not verify file state before patching" in response.message
     assert shared_ws_manager.ops == ["stat"]
     assert target.read_text(encoding="utf-8") == "line-1\nline-2\n"

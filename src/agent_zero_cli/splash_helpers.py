@@ -6,10 +6,11 @@ from typing import TYPE_CHECKING, Any, Mapping
 from rich.text import Text
 from textual.widgets import ContentSwitcher
 
-from agent_zero_cli.client import DEFAULT_HOST
+from agent_zero_cli.client import DEFAULT_HOST, normalize_host
 from agent_zero_cli.widgets import (
     ChatInput,
     ComputerUseBanner,
+    ConnectionStatus,
     DynamicFooter,
     MessageQueueBar,
     SplashAction,
@@ -45,10 +46,6 @@ async def refresh_workspace_from_settings(app: AgentZeroCLI) -> None:
 
 def splash_host(app: AgentZeroCLI) -> str:
     return app._splash_state.host or app.config.instance_url or DEFAULT_HOST
-
-
-def normalize_host(host: str) -> str:
-    return host.strip() or DEFAULT_HOST
 
 
 def set_splash_state(app: AgentZeroCLI, **changes: Any) -> None:
@@ -139,6 +136,12 @@ def sync_body_mode(app: AgentZeroCLI) -> None:
 
 def sync_composer_visibility(app: AgentZeroCLI) -> None:
     show_composer = app.connected and (app.current_context_has_messages or app._splash_state.stage == "ready")
+    try:
+        status = app.query_one("#connection-status", ConnectionStatus)
+        status.display = app.connected or app._splash_state.stage != "host"
+    except Exception:
+        pass
+
     try:
         input_widget = app.query_one("#message-input", ChatInput)
         input_widget.display = show_composer

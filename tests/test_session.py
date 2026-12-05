@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +72,7 @@ class FakeClient:
         self.unsubscribe_calls: list[str] = []
         self.remote_tree_updates: list[dict[str, Any]] = []
         self.create_calls = 0
+        self.create_profiles: list[str | None] = []
         self.sent_messages: list[tuple[str, str, list[str] | None]] = []
         self.queued_messages: list[tuple[str, str, list[str] | None]] = []
         self.queue_send_calls: list[tuple[str, str | None, bool]] = []
@@ -118,9 +121,16 @@ class FakeClient:
         self.hello_calls.append(payload)
         return {"exec_config": {"version": 1}}
 
-    async def create_chat(self, *, current_context_id: str | None = None) -> str:
-        del current_context_id
+    async def create_chat(
+        self,
+        *,
+        current_context_id: str | None = None,
+        agent_profile: str | None = None,
+        project_name: str | None = None,
+    ) -> str:
+        del current_context_id, project_name
         self.create_calls += 1
+        self.create_profiles.append(agent_profile)
         return self.create_chat_id
 
     async def list_chats(self) -> list[dict[str, Any]]:
@@ -215,6 +225,28 @@ def reset_fake_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config_mod, "_ENV_FILE", env_file)
 
 
+@pytest.mark.parametrize("limits", [(7, 31, 42, 900), (0, 0, 0, 0)])
+def test_session_remote_tree_config_sets_limits(
+    tmp_path: Path, limits: tuple[int, int, int, int],
+) -> None:
+    session = ConnectorSession(
+        CLIConfig(
+            remote_tree_max_depth=limits[0],
+            remote_tree_max_files=limits[1],
+            remote_tree_max_folders=limits[2],
+            remote_tree_max_lines=limits[3],
+        ),
+        workspace=tmp_path,
+    )
+
+    assert (
+        session.remote_files.max_depth,
+        session.remote_files.max_files,
+        session.remote_files.max_folders,
+        session.remote_files.max_lines,
+    ) == limits
+
+
 async def test_session_connects_and_advertises_headless_metadata(tmp_path: Path) -> None:
     FakeClient.chat_metadata = {"ctx-default": {"last_message": "hello"}}
     observer = Observer()
@@ -235,12 +267,36 @@ async def test_session_connects_and_advertises_headless_metadata(tmp_path: Path)
     assert client.hello_calls[-1]["computer_use"]["enabled"] is False
     assert client.hello_calls[-1]["host_browser"]["supported"] is False
     assert client.hello_calls[-1]["remote_files"] == {
+        "file_browser": 1,
+        "root_path": str(tmp_path),
         "enabled": True,
         "write_enabled": True,
         "mode": "read_write",
     }
     assert client.hello_calls[-1]["remote_exec"] == {"enabled": True}
 
+    await session.close()
+
+
+async def test_new_chat_uses_requested_agent_profile(tmp_path: Path) -> None:
+    session = ConnectorSession(
+        CLIConfig(),
+        Observer(),
+        workspace=tmp_path,
+        client_factory=FakeClient,
+        remember_context=False,
+    )
+
+    context_id = await session.connect(
+        "http://agent.test",
+        new_chat=True,
+        new_chat_agent_profile="developer",
+    )
+
+    client = FakeClient.instances[-1]
+    assert context_id == "ctx-created"
+    assert client.create_profiles == ["developer"]
+    assert client.subscribe_calls == [("ctx-created", 0)]
     await session.close()
 
 
@@ -303,6 +359,9 @@ class FakeHostBrowser:
     async def handle_op(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.requests.append(payload)
         return {"op_id": payload.get("op_id"), "ok": True, "result": {"browser": True}}
+
+    async def release_uploads(self) -> None:
+        self.uploads_released = True
 
     async def close(self) -> None:
         self.closed += 1
@@ -416,6 +475,63 @@ async def test_tools_only_gateway_reconnects_without_context(
     assert client.subscribe_calls == []
     assert len(client.hello_calls) >= 3
     await session.close()
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+async def test_gateway_waits_for_handshake_before_reporting_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reconnect: bool, fail: bool,
+) -> None:
+    monkeypatch.setattr("agent_zero_cli.session._RECOVERY_DELAYS_SECONDS", (0.0,))
+    entered, release = asyncio.Event(), asyncio.Event()
+    states: list[str] = []
+
+    class WaitingClient(GatewayFakeClient):
+        wait_for_hello = not reconnect
+
+        async def send_hello(self, **payload: Any) -> dict[str, Any]:
+            if self.wait_for_hello:
+                entered.set()
+                await release.wait()
+                if fail:
+                    raise RuntimeError("Handshake failed")
+            return await super().send_hello(**payload)
+
+    session = ConnectorSession(
+        CLIConfig(), Observer(), workspace=tmp_path, client_factory=WaitingClient,
+        tools_only=True, gateway={"id": "launcher-test", "scopes": {"files": True}},
+        on_gateway_state_change=lambda metadata: states.append(metadata["state"]),
+    )
+    if reconnect:
+        await session.connect("http://agent.test")
+        states.clear()
+        client = FakeClient.instances[-1]
+        client.wait_for_hello = True
+        client.connected = False
+        session._handle_disconnect()
+        task = session._recovery_task
+    else:
+        task = asyncio.create_task(session.connect("http://agent.test"))
+    assert task is not None
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert session.connected is False
+        assert "connected" not in states
+        release.set()
+        if fail and not reconnect:
+            with pytest.raises(SessionError, match="Handshake failed"):
+                await task
+        else:
+            await task
+        assert session.connected is (not fail)
+        assert ("connected" in states) is (not fail)
+        if not fail:
+            assert FakeClient.instances[-1].hello_calls[-1]["gateway"]["state"] == "connected"
+    finally:
+        release.set()
+        with contextlib.suppress(SessionError):
+            await task
+        await session.close()
 
 
 async def test_tools_only_gateway_requires_both_core_features(tmp_path: Path) -> None:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from functools import lru_cache
 import hashlib
 import json
@@ -9,7 +8,6 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -17,16 +15,16 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
-# Legacy location kept as a public constant for compatibility. The helper source is
-# owned by Agent Zero's Browser plugin and is delivered over the connector protocol.
-CONTENT_HELPER_PATH = Path(__file__).resolve().parent / "assets" / "browser-page-content.js"
+from agent_zero_cli.text_utils import coerce_bool
+
 CONTENT_HELPER_PAYLOAD_KEY = "content_helper"
 DOM_HELPER_PAYLOAD_KEY = "dom_helper"
 DEFAULT_VIEWPORT = {"width": 1280, "height": 800}
 CHROME_SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 HOST_BROWSER_ARTIFACT_ROOT_ENV = "A0_HOST_BROWSER_ARTIFACT_ROOT"
 DEFAULT_HOST_BROWSER_ARTIFACT_ROOT = Path(tempfile.gettempdir()) / "_a0_connector" / "host_browser"
-PLAYWRIGHT_PYTHON_PACKAGE = "playwright"
+SAFARI_EXECUTABLE_PATH = Path("/Applications/Safari.app/Contents/MacOS/Safari")
+SAFARI_DRIVER_PATH = Path("/usr/bin/safaridriver")
 HOST_BROWSER_OZONE_PLATFORM_ENV = "A0_HOST_BROWSER_OZONE_PLATFORM"
 HOST_BROWSER_REMOTE_DEBUGGING_ENDPOINTS_ENV = "A0_HOST_BROWSER_REMOTE_DEBUGGING_ENDPOINTS"
 REMOTE_DEBUGGING_CONNECT_TIMEOUT_SECONDS = 60.0
@@ -34,11 +32,12 @@ REMOTE_DEBUGGING_RESTRICTED_MAJOR = 136
 REMOTE_DEBUGGING_ENABLE_URL = "chrome://inspect/#remote-debugging"
 REMOTE_DEBUGGING_ENABLE_LABEL = "Allow remote debugging for this browser instance"
 RELAUNCH_CONTEXT_ID = "_a0_cli_browser_check"
-MAX_INSTALL_OUTPUT_CHARS = 4000
 _URL_SCHEME_RE = re.compile(r"^[a-z][a-z\d+\-.]*:", re.I)
 _SAFE_CONTEXT_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 _SUPPORTED_ACTIONS = {
+    "cdp",
     "open",
+    "open_remote_debugging",
     "list",
     "state",
     "set_active",
@@ -75,17 +74,16 @@ _SUPPORTED_ACTIONS = {
     "multi",
     "status",
 }
-_SENSITIVE_ACTIONS = {"content", "detail", "evaluate", "screenshot", "screenshot_file"}
 _VALID_MODIFIERS = {"Control", "Shift", "Alt", "Meta"}
 BROWSER_REEXPORTS = [
-    "CONTENT_HELPER_PATH",
     "CONTENT_HELPER_PAYLOAD_KEY",
     "DOM_HELPER_PAYLOAD_KEY",
     "DEFAULT_VIEWPORT",
     "CHROME_SINGLETON_FILES",
     "HOST_BROWSER_ARTIFACT_ROOT_ENV",
     "DEFAULT_HOST_BROWSER_ARTIFACT_ROOT",
-    "PLAYWRIGHT_PYTHON_PACKAGE",
+    "SAFARI_EXECUTABLE_PATH",
+    "SAFARI_DRIVER_PATH",
     "HOST_BROWSER_OZONE_PLATFORM_ENV",
     "HOST_BROWSER_REMOTE_DEBUGGING_ENDPOINTS_ENV",
     "REMOTE_DEBUGGING_CONNECT_TIMEOUT_SECONDS",
@@ -93,12 +91,10 @@ BROWSER_REEXPORTS = [
     "REMOTE_DEBUGGING_ENABLE_URL",
     "REMOTE_DEBUGGING_ENABLE_LABEL",
     "RELAUNCH_CONTEXT_ID",
-    "MAX_INSTALL_OUTPUT_CHARS",
     "BrowserCandidate",
     "BrowserProfile",
     "ProfileLockState",
     "normalize_action",
-    "action_is_sensitive",
     "normalize_url",
     "detect_browser_candidates",
     "a0_managed_user_data_dir",
@@ -134,8 +130,6 @@ BROWSER_REEXPORTS = [
     "safe_context_id",
     "screenshot_output_path",
     "multi_group_key",
-    "playwright_python_install_command",
-    "playwright_python_install_commands",
     "content_helper_sha256",
     "parse_dom_helper_payload",
     "parse_content_helper_payload",
@@ -246,6 +240,8 @@ class BrowserProfile:
 
     @property
     def profile_path_display(self) -> str:
+        if self.is_safari:
+            return self.executable_path
         return self.cdp_endpoint or str(self.profile_path)
 
     @property
@@ -257,8 +253,14 @@ class BrowserProfile:
         return bool(self.cdp_endpoint)
 
     @property
+    def is_safari(self) -> bool:
+        return self.family == "safari"
+
+    @property
     def browser_id(self) -> str:
         if self.cdp_endpoint:
+            if self.user_data_dir != Path():
+                return normalize_host_browser_selection(self.family)
             return normalize_host_browser_selection(self.cdp_endpoint)
         label = normalize_host_browser_selection(self.profile_label)
         family = normalize_host_browser_selection(self.family)
@@ -279,7 +281,9 @@ class BrowserProfile:
             "profile_label": self.profile_label,
             "display_name": self.display_name,
             "cdp_endpoint": self.cdp_endpoint,
-            "locked": False if self.is_remote_debugging else is_profile_locked(self.profile_path),
+            "locked": False
+            if self.is_remote_debugging or self.is_safari
+            else is_profile_locked(self.profile_path),
         }
 
 
@@ -309,19 +313,6 @@ def normalize_action(value: object) -> str:
         "close_all_browsers": "close_all",
     }
     return aliases.get(normalized, normalized)
-
-
-def action_is_sensitive(payload: dict[str, Any]) -> bool:
-    action = normalize_action(payload.get("action"))
-    if action in _SENSITIVE_ACTIONS:
-        return True
-    if action == "list" and coerce_bool(payload.get("include_content")):
-        return True
-    if action == "multi":
-        calls = payload.get("calls")
-        if isinstance(calls, list):
-            return any(action_is_sensitive(call) for call in calls if isinstance(call, dict))
-    return False
 
 
 def normalize_url(value: str) -> str:
@@ -359,7 +350,17 @@ def _detect_macos_candidates() -> list[BrowserCandidate]:
         for f, label, exe, profile in specs
         if exe.exists()
     ]
-    return _with_a0_managed_candidates(candidates)
+    candidates = _with_a0_managed_candidates(candidates)
+    if SAFARI_EXECUTABLE_PATH.exists():
+        candidates.append(
+            BrowserCandidate(
+                "safari",
+                "Safari",
+                str(SAFARI_EXECUTABLE_PATH),
+                Path(),
+            )
+        )
+    return candidates
 
 
 def _detect_windows_candidates() -> list[BrowserCandidate]:
@@ -479,6 +480,17 @@ def base_browser_family(family: str) -> str:
 
 
 def discover_profiles(candidate: BrowserCandidate) -> list[BrowserProfile]:
+    if candidate.family == "safari":
+        return [
+            BrowserProfile(
+                family="safari",
+                family_label=candidate.label,
+                executable_path=candidate.executable_path,
+                user_data_dir=Path(),
+                profile_directory="Default",
+                display_name="Automation window",
+            )
+        ]
     root = candidate.user_data_dir.expanduser()
     if is_a0_managed_family(candidate.family):
         return [
@@ -516,7 +528,7 @@ def discover_remote_debugging_profiles(candidates: Iterable[BrowserCandidate] | 
     seen: set[str] = set()
     candidate_list = list(candidates) if candidates is not None else detect_browser_candidates()
     for candidate in candidate_list:
-        if is_a0_managed_family(candidate.family):
+        if is_a0_managed_family(candidate.family) or candidate.family == "safari":
             continue
         endpoint = remote_debugging_endpoint_from_user_data_dir(candidate.user_data_dir)
         if not endpoint or endpoint in seen:
@@ -671,9 +683,11 @@ def profile_lock_state(profile_path: Path | str) -> ProfileLockState:
 
 
 def profile_lock_state_for_profile(profile: BrowserProfile) -> ProfileLockState:
+    if profile.is_safari:
+        return ProfileLockState(False)
     if profile.is_remote_debugging:
         return ProfileLockState(False)
-    return profile_lock_state(profile.profile_path)
+    return profile_lock_state(profile.user_data_dir)
 
 
 def is_profile_locked(profile_path: Path | str) -> bool:
@@ -730,7 +744,7 @@ def remote_debugging_restriction_reason(profile: BrowserProfile) -> str:
     ):
         managed_family = f"{profile.family}-a0"
         return (
-            "This Chromium-family browser blocks Playwright remote debugging for its default "
+            "This Chromium-family browser blocks command-line remote debugging for its default "
             f"data directory in version {major}+. {remote_debugging_enable_hint()} "
             "Or choose Clean Agent profile in Browser settings, or select the "
             f"A0-controlled local profile with /browser profile "
@@ -743,12 +757,21 @@ def remote_debugging_restriction_reason(profile: BrowserProfile) -> str:
 def remote_debugging_enable_hint() -> str:
     return (
         f"Open {REMOTE_DEBUGGING_ENABLE_URL} in the browser you want Agent Zero to use, "
-        f"enable \"{REMOTE_DEBUGGING_ENABLE_LABEL}\", then run /browser host on again."
+        f"enable \"{REMOTE_DEBUGGING_ENABLE_LABEL}\", choose a browser profile and click "
+        "Allow if Chrome asks, then retry."
     )
 
 
 @lru_cache(maxsize=32)
 def browser_major_version(executable_path: str) -> int | None:
+    if platform.system() == "Windows":
+        try:
+            import win32api
+
+            version = win32api.GetFileVersionInfo(executable_path, "\\")
+            return (int(version["FileVersionMS"]) >> 16) & 0xFFFF
+        except Exception:
+            return None
     try:
         result = subprocess.run(
             [executable_path, "--version"],
@@ -807,21 +830,6 @@ def _resolve_path(path: Path | str) -> Path:
     return Path(path).expanduser().resolve(strict=False)
 
 
-def coerce_bool(value: object, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    normalized = str(value).strip().lower()
-    if normalized in {"1", "true", "yes", "on", "enabled"}:
-        return True
-    if normalized in {"0", "false", "no", "off", "disabled", ""}:
-        return False
-    return default
-
-
 def coerce_int(value: object, *, default: int = 0) -> int:
     try:
         return int(value)
@@ -859,19 +867,23 @@ def normalize_modifiers(modifiers: list[str] | str | None) -> list[str] | None:
     return normalized
 
 
-def normalize_upload_paths(path: str = "", paths: list[str] | None = None) -> list[str]:
+def normalize_upload_paths(path: str = "", paths: list[str] | None = None, *, workspace=None) -> list[str]:
     raw_paths: list[str] = []
     if isinstance(paths, list):
         raw_paths.extend(str(item or "").strip() for item in paths)
     if str(path or "").strip():
         raw_paths.append(str(path or "").strip())
     normalized: list[str] = []
-    for raw_path in raw_paths:
-        if not raw_path:
+    for name in raw_paths:
+        if not name:
             continue
-        candidate = Path(raw_path).expanduser().resolve()
-        if not candidate.is_file():
-            raise FileNotFoundError(f"Upload file does not exist on the CLI host: {candidate}")
+        if workspace is not None:
+            from agent_zero_cli.file_browser import checked_path
+            candidate = checked_path(workspace, {"root_path": workspace.scan_root, "path": name})
+        else:
+            candidate = Path(name).expanduser().resolve()
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Upload file does not exist on the CLI host: {candidate}")
         normalized.append(str(candidate))
     if not normalized:
         raise ValueError("upload_file requires path or non-empty paths")
@@ -887,12 +899,12 @@ def safe_context_id(context_id: str) -> str:
     return _SAFE_CONTEXT_RE.sub("_", str(context_id or "default")).strip("._") or "default"
 
 
-def screenshot_output_path(context_id: str, browser_id: int, path: str = "") -> tuple[Path, str, str]:
+def screenshot_output_path(
+    context_id: str, browser_id: int, path: str = "", image_format: str = "jpeg",
+) -> tuple[Path, str, str]:
     raw_path = str(path or "").strip()
     if raw_path:
         output_path = Path(raw_path).expanduser()
-        if not output_path.is_absolute():
-            output_path = artifact_root() / safe_context_id(context_id) / output_path
         suffix = output_path.suffix.lower()
         if suffix == ".png":
             return output_path, "png", "image/png"
@@ -900,10 +912,14 @@ def screenshot_output_path(context_id: str, browser_id: int, path: str = "") -> 
             output_path = output_path.with_suffix(".jpg") if not suffix else output_path.with_name(f"{output_path.name}.jpg")
         return output_path, "jpeg", "image/jpeg"
 
+    image_format = str(image_format or "jpeg").strip().lower()
+    if image_format not in {"jpeg", "png"}:
+        raise ValueError("Screenshot image_format must be jpeg or png.")
+    suffix = ".png" if image_format == "png" else ".jpg"
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     millis = int((time.time() % 1) * 1000)
-    output_path = artifact_root() / safe_context_id(context_id) / f"host-browser-{int(browser_id)}-{timestamp}-{millis:03d}.jpg"
-    return output_path, "jpeg", "image/jpeg"
+    output_path = artifact_root() / safe_context_id(context_id) / f"host-browser-{int(browser_id)}-{timestamp}-{millis:03d}{suffix}"
+    return output_path, image_format, f"image/{image_format}"
 
 
 def multi_group_key(call: dict[str, Any]) -> Any:
@@ -919,50 +935,16 @@ def multi_group_key(call: dict[str, Any]) -> Any:
         return raw
 
 
-def playwright_python_install_command(python_executable: str = sys.executable) -> list[str]:
-    return playwright_python_install_commands(python_executable)[0]
-
-
-def playwright_python_install_commands(python_executable: str = sys.executable) -> list[list[str]]:
-    uv = shutil.which("uv")
-    if uv:
-        return [
-            [
-                uv,
-                "pip",
-                "install",
-                "--python",
-                python_executable,
-                PLAYWRIGHT_PYTHON_PACKAGE,
-            ]
-        ]
-    return [[python_executable, "-m", "pip", "install", PLAYWRIGHT_PYTHON_PACKAGE]]
-
-
-async def _run_install_command(command: list[str]) -> tuple[int, str]:
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    stdout, _ = await process.communicate()
-    output = stdout.decode("utf-8", errors="replace") if stdout else ""
-    return int(process.returncode or 0), output
-
-
-def _trim_install_output(output: str) -> str:
-    cleaned = str(output or "").strip()
-    if not cleaned:
-        return "no output"
-    if len(cleaned) <= MAX_INSTALL_OUTPUT_CHARS:
-        return cleaned
-    return "..." + cleaned[-MAX_INSTALL_OUTPUT_CHARS:]
-
-
 def format_profile_rows(profiles: Iterable[BrowserProfile]) -> list[str]:
     rows = []
     for profile in profiles:
-        lock = "allowed" if profile.is_remote_debugging else "locked" if is_profile_locked(profile.profile_path) else "ready"
+        lock = (
+            "allowed"
+            if profile.is_remote_debugging
+            else "locked"
+            if not profile.is_safari and is_profile_locked(profile.profile_path)
+            else "ready"
+        )
         rows.append(
             f"{profile.family} {profile.profile_label} - {profile.display_name} "
             f"({profile.profile_path_display}) [{lock}]"

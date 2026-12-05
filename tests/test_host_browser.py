@@ -1,21 +1,29 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from agent_zero_cli.remote_files import RemoteFileUtility
 
 import pytest
 
 import agent_zero_cli.host_browser_common as host_browser_common
 import agent_zero_cli.host_browser_manager as host_browser_manager_module
+import agent_zero_cli.host_browser_safari as host_browser_safari
+import agent_zero_cli.host_browser_session as host_browser_session_module
 from agent_zero_cli.config import CLIConfig
 from agent_zero_cli.host_browser import (
     BrowserCandidate,
     BrowserProfile,
-    CONTENT_HELPER_PATH,
     HostBrowserManager,
     HostBrowserSession,
     ProfileLockState,
     RELAUNCH_CONTEXT_ID,
+    SafariContext,
     a0_managed_user_data_dir,
     chromium_launch_args,
     content_helper_sha256,
@@ -33,6 +41,40 @@ from agent_zero_cli.host_browser import (
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("args", [{"expression": "document.title"}, {}, {"script": " "}, {"script": 42}])
+async def test_evaluate_rejects_missing_or_invalid_script(monkeypatch, args):
+    session = HostBrowserSession(context_id="ctx-evaluate", profile=None)
+    started = AsyncMock()
+    monkeypatch.setattr(session, "ensure_started", started)
+    with pytest.raises(ValueError, match="non-empty 'script'"):
+        await session.dispatch({"action": "evaluate", **args})
+    result = await session.dispatch({"action": "multi", "calls": [{"action": "evaluate", **args}]})
+    assert result == [{"ok": False, "error": "evaluate requires a non-empty 'script' string"}]
+    started.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", [None, False, 0, {"answer": 42}])
+async def test_evaluate_preserves_javascript_results(monkeypatch, value):
+    session = HostBrowserSession(context_id="ctx-evaluate", profile=None)
+    page = SimpleNamespace(
+        evaluate=AsyncMock(return_value=value), is_closed=lambda: False,
+    )
+    session.pages[3] = host_browser_session_module.HostBrowserPage(3, page)
+    monkeypatch.setattr(session, "ensure_started", AsyncMock())
+    monkeypatch.setattr(session, "_resolve_browser_id", lambda _: 3)
+    monkeypatch.setattr(session, "_page", lambda _: page)
+    monkeypatch.setattr(session, "_state", AsyncMock(return_value={"id": 3}))
+    script = "() => globalThis.probeValue"
+    result = await session.evaluate(3, script)
+    assert result == {"result": value, "state": {"id": 3}}
+    page.evaluate.assert_awaited_once_with(script, timeout=45)
+
+
+@pytest.fixture(autouse=True)
+def _linux_host_browser_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host_browser_common.platform, "system", lambda: "Linux")
 
 MINIMAL_CONTENT_HELPER_SOURCE = """
 (() => {
@@ -112,6 +154,7 @@ class FakePage:
         self.mouse = FakeMouse()
         self.viewport_size = {"width": 1280, "height": 800}
         self.handlers = {}
+        self.closed = False
 
     def on(self, event: str, callback) -> None:
         self.handlers[event] = callback
@@ -141,24 +184,26 @@ class FakePage:
         return payload
 
     async def close(self) -> None:
-        return None
+        self.closed = True
+
+    def is_closed(self) -> bool:
+        return self.closed
 
     async def set_viewport_size(self, viewport: dict[str, int]) -> None:
         self.viewport_size = dict(viewport)
 
 
 class FakeContext:
+    is_connected = True
+
+    async def discover_pages(self):
+        return list(self.pages)
+
     def __init__(self) -> None:
         self.pages = []
         self.handlers = {}
         self.closed = False
         self.init_scripts: list[str] = []
-
-    def set_default_timeout(self, timeout: int) -> None:
-        del timeout
-
-    def set_default_navigation_timeout(self, timeout: int) -> None:
-        del timeout
 
     def on(self, event: str, callback) -> None:
         self.handlers[event] = callback
@@ -180,50 +225,19 @@ class FakeContext:
         return None
 
 
-class FakeBrowser:
-    def __init__(self, context: FakeContext) -> None:
-        self.contexts = [context]
+@pytest.fixture
+def browser_context(monkeypatch):
+    context = FakeContext()
 
-    async def new_context(self, **_: object) -> FakeContext:
-        context = FakeContext()
-        self.contexts.append(context)
-        return context
+    async def launch(adapter, session):
+        session.browser = session.context = context
 
-
-class FakeChromium:
-    def __init__(self) -> None:
-        self.launch_kwargs: dict[str, object] = {}
-        self.cdp_endpoint = ""
-        self.context = FakeContext()
-
-    async def launch_persistent_context(self, **kwargs: object) -> FakeContext:
-        self.launch_kwargs = dict(kwargs)
-        return self.context
-
-    async def connect_over_cdp(self, endpoint: str) -> FakeBrowser:
-        self.cdp_endpoint = endpoint
-        return FakeBrowser(self.context)
-
-
-class FakePlaywright:
-    def __init__(self) -> None:
-        self.chromium = FakeChromium()
-        self.stopped = False
-
-    async def stop(self) -> None:
-        self.stopped = True
-
-
-class FakeStarter:
-    def __init__(self, playwright: FakePlaywright) -> None:
-        self.playwright = playwright
-
-    async def start(self) -> FakePlaywright:
-        return self.playwright
+    monkeypatch.setattr(host_browser_session_module._CDPRuntimeAdapter, "_launch", launch)
+    return context
 
 
 def test_discover_profiles_reads_local_state_names(tmp_path: Path) -> None:
-    root = tmp_path / "Chrome"
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     (root / "Profile 1").mkdir()
     (root / "Local State").write_text(
@@ -265,6 +279,250 @@ def test_a0_managed_user_data_dir_is_separate_from_default_chrome_dir(
     assert path != tmp_path / "config" / "google-chrome"
 
 
+def test_safari_profile_is_selectable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    executable = tmp_path / "Safari"
+    driver = tmp_path / "safaridriver"
+    executable.touch()
+    driver.touch()
+    monkeypatch.setattr(host_browser_manager_module.sys, "platform", "darwin")
+    monkeypatch.setattr(host_browser_manager_module, "SAFARI_DRIVER_PATH", driver)
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=True),
+        candidate_provider=lambda: [
+            BrowserCandidate("safari", "Safari", str(executable), Path())
+        ],
+    )
+
+    metadata = manager.hello_metadata(
+        profile_mode="existing",
+        browser_selection="safari",
+    )
+
+    assert metadata["supported"] is True
+    assert metadata["can_repair"] is False
+    assert metadata["browser_id"] == "safari:default"
+    assert metadata["browser_label"] == "Safari - Automation window"
+    assert metadata["profile_path"] == str(executable)
+    assert "safari_webdriver" in metadata["features"]
+
+
+class FakeSafariProtocol:
+    def __init__(self) -> None:
+        self.current_handle = ""
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.url = "about:blank"
+
+    async def session_request(
+        self,
+        method: str,
+        path: str = "",
+        payload: dict | None = None,
+    ) -> object:
+        self.calls.append((method, path, payload))
+        if (method, path) == ("GET", "window/handles"):
+            return ["tab-1"]
+        if (method, path) == ("POST", "window"):
+            self.current_handle = str((payload or {}).get("handle") or "")
+            return None
+        if (method, path) == ("POST", "url"):
+            self.url = str((payload or {}).get("url") or "")
+            return None
+        if (method, path) == ("GET", "url"):
+            return self.url
+        if (method, path) == ("GET", "title"):
+            return "Safari example"
+        if (method, path) == ("POST", "execute/sync"):
+            args = (payload or {}).get("args") or []
+            return args[0] if args else "complete"
+        if (method, path) == ("GET", "screenshot"):
+            return base64.b64encode(
+                base64.b64decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                )
+            ).decode("ascii")
+        return None
+
+
+async def test_safari_page_maps_existing_browser_operations_to_webdriver() -> None:
+    driver = FakeSafariProtocol()
+    context = SafariContext(driver)  # type: ignore[arg-type]
+    await context.discover_pages(notify=False)
+    page = await context.new_page()
+
+    await page.goto("https://example.com/")
+    evaluated = await page.evaluate("(value) => value", {"answer": 42})
+    await page.evaluate(MINIMAL_CONTENT_HELPER_SOURCE)
+    await page.mouse.click(10, 20)
+    await page.keyboard.press("Meta+Enter")
+    screenshot = await page.screenshot(type="jpeg", quality=75)
+
+    assert evaluated == {"answer": 42}
+    assert screenshot.startswith(b"\xff\xd8")
+    execute = [call for call in driver.calls if call[:2] == ("POST", "execute/sync")]
+    assert execute[0][2] == {
+        "script": "return ((value) => value)(arguments[0]);",
+        "args": [{"answer": 42}],
+    }
+    assert execute[1][2] == {"script": MINIMAL_CONTENT_HELPER_SOURCE.strip(), "args": []}
+    actions = [call for call in driver.calls if call[:2] == ("POST", "actions")]
+    assert any(call[2]["actions"][0]["type"] == "pointer" for call in actions)
+    assert any(call[2]["actions"][0]["type"] == "key" for call in actions)
+    with pytest.raises(RuntimeError, match="viewport screenshots"):
+        await page.screenshot(full_page=True)
+
+
+async def test_safari_session_restarts_after_driver_or_session_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_zero_cli.host_browser_session as host_browser_session_module
+
+    instances = []
+
+    class FakeProcess:
+        returncode: int | None = None
+
+    class FakeSafariDriver:
+        def __init__(self) -> None:
+            self.process = FakeProcess()
+            self.context = FakeContext()
+            self.closed = False
+            self.session_active = True
+            instances.append(self)
+
+        async def start(self) -> FakeContext:
+            return self.context
+
+        async def session_request(self, *_: object) -> list[str]:
+            if not self.session_active:
+                raise host_browser_safari.SafariDriverError("invalid session id")
+            return []
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(host_browser_session_module, "SafariDriver", FakeSafariDriver)
+    session = HostBrowserSession(
+        context_id="ctx-safari-recovery",
+        profile=BrowserProfile(
+            "safari",
+            "Safari",
+            "/Applications/Safari.app",
+            Path(),
+            "Default",
+            "Automation window",
+        ),
+    )
+
+    await session.ensure_started()
+    instances[0].process.returncode = -15
+    await session.ensure_started()
+    instances[1].session_active = False
+    await session.ensure_started()
+
+    assert len(instances) == 3
+    assert all(instance.closed for instance in instances[:2])
+    assert session.browser is instances[2]
+    assert session.context is instances[2].context
+    await session.close()
+
+
+async def test_safari_manager_releases_stale_session_for_new_context(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import agent_zero_cli.host_browser_session as host_browser_session_module
+
+    instances = []
+
+    class FakeProcess:
+        returncode: int | None = None
+
+    class FakeSafariContext(FakeContext):
+        async def discover_pages(self) -> list[FakePage]:
+            return []
+
+    class FakeSafariDriver:
+        def __init__(self) -> None:
+            self.process = FakeProcess()
+            self.context = FakeSafariContext()
+            self.closed = False
+            self.session_active = True
+            instances.append(self)
+
+        async def start(self) -> FakeSafariContext:
+            return self.context
+
+        async def session_request(self, *_: object) -> list[str]:
+            if not self.session_active:
+                raise host_browser_safari.SafariDriverError("invalid session id")
+            return []
+
+        async def close(self) -> None:
+            self.closed = True
+
+    executable = tmp_path / "Safari"
+    driver = tmp_path / "safaridriver"
+    executable.touch()
+    driver.touch()
+    monkeypatch.setattr(host_browser_manager_module.sys, "platform", "darwin")
+    monkeypatch.setattr(host_browser_manager_module, "SAFARI_DRIVER_PATH", driver)
+    monkeypatch.setattr(host_browser_session_module, "SafariDriver", FakeSafariDriver)
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=True),
+        candidate_provider=lambda: [
+            BrowserCandidate("safari", "Safari", str(executable), Path())
+        ],
+    )
+
+    first = await manager.handle_op(
+        {
+            "op_id": "op-safari-first",
+            "context_id": "ctx-safari-first",
+            "action": "list",
+            "browser_selection": "safari",
+        }
+    )
+    instances[0].session_active = False
+    second = await manager.handle_op(
+        {
+            "op_id": "op-safari-second",
+            "context_id": "ctx-safari-second",
+            "action": "list",
+            "browser_selection": "safari",
+        }
+    )
+    third = await manager.handle_op(
+        {
+            "op_id": "op-safari-third",
+            "context_id": "ctx-safari-third",
+            "action": "list",
+            "browser_selection": "safari",
+        }
+    )
+
+    assert first["ok"] is True
+    assert second["ok"] is True
+    assert third["code"] == "HOST_BROWSER_CONTEXT_ACTIVE"
+    assert instances[0].closed is True
+    assert len(instances) == 2
+    assert set(manager._sessions) == {"ctx-safari-second"}
+    await manager.close()
+
+
+def test_safari_permission_error_names_the_current_settings_path() -> None:
+    message = host_browser_safari._friendly_driver_error(
+        "Remote automation is not enabled."
+    )
+
+    assert "Safari > Settings > Advanced" in message
+    assert "Show features for web developers" in message
+    assert "Developer" in message
+    assert "Allow remote automation" in message
+
+
 def test_linux_candidate_detection_includes_major_chromium_browsers(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -290,7 +548,7 @@ def test_linux_candidate_detection_includes_major_chromium_browsers(
 
 
 def test_content_helper_source_is_owned_by_agent_zero_browser_plugin() -> None:
-    assert not CONTENT_HELPER_PATH.exists()
+    assert not (Path(__file__).resolve().parents[1] / "src/agent_zero_cli/assets/browser-page-content.js").exists()
 
     agent_zero_asset = (
         Path(__file__).resolve().parents[2]
@@ -399,6 +657,7 @@ def test_remote_debugging_profile_is_discovered_when_chrome_allows_it(
     )
     assert len(profiles) == 1
     assert profiles[0].family == "chrome-cdp"
+    assert profiles[0].browser_id == "chrome-cdp"
     assert profiles[0].profile_label == "localhost:9222"
     assert profiles[0].cdp_endpoint == "ws://localhost:9222/devtools/browser/test"
     assert profiles[0].as_dict()["locked"] is False
@@ -532,7 +791,6 @@ def test_selected_profile_prefers_user_allowed_remote_debugging_over_a0_profile(
         candidate_provider=lambda: [
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), a0_root)
         ],
-        playwright_available=True,
     )
 
     selected = manager.selected_profile(profile_mode="existing")
@@ -541,14 +799,13 @@ def test_selected_profile_prefers_user_allowed_remote_debugging_over_a0_profile(
     assert selected.family == "chrome-cdp"
 
 
-def test_remote_debugging_profile_does_not_require_playwright(tmp_path: Path) -> None:
+def test_remote_debugging_profile_is_supported(tmp_path: Path) -> None:
     root = tmp_path / "google-chrome"
     root.mkdir()
     (root / "DevToolsActivePort").write_text("9222\n/devtools/browser/test\n", encoding="utf-8")
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", "/bin/chrome", root)],
-        playwright_available=False,
     )
 
     metadata = manager.hello_metadata()
@@ -556,39 +813,6 @@ def test_remote_debugging_profile_does_not_require_playwright(tmp_path: Path) ->
     assert metadata["supported"] is True
     assert metadata["browser_family"] == "chrome-cdp"
     assert metadata["cdp_endpoint"] == "ws://localhost:9222/devtools/browser/test"
-
-
-def test_playwright_install_command_targets_a0_python_with_uv(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        host_browser_common.shutil,
-        "which",
-        lambda name: "/opt/uv/bin/uv" if name == "uv" else None,
-    )
-
-    assert host_browser_common.playwright_python_install_command("/tmp/a0-python") == [
-        "/opt/uv/bin/uv",
-        "pip",
-        "install",
-        "--python",
-        "/tmp/a0-python",
-        "playwright",
-    ]
-
-
-def test_playwright_install_command_falls_back_to_python_pip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(host_browser_common.shutil, "which", lambda name: None)
-
-    assert host_browser_common.playwright_python_install_command("/tmp/a0-python") == [
-        "/tmp/a0-python",
-        "-m",
-        "pip",
-        "install",
-        "playwright",
-    ]
 
 
 def test_saved_default_profile_uses_authorized_remote_debugging(tmp_path: Path) -> None:
@@ -602,7 +826,6 @@ def test_saved_default_profile_uses_authorized_remote_debugging(tmp_path: Path) 
             host_browser_profile_label="Default",
         ),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", "/bin/chrome", root)],
-        playwright_available=False,
     )
 
     selected = manager.selected_profile(profile_mode="existing")
@@ -620,17 +843,38 @@ def test_hello_metadata_advertises_host_browser_inventory(tmp_path: Path) -> Non
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", "/bin/chrome", root)],
-        playwright_available=True,
     )
 
     metadata = manager.hello_metadata()
     advertised = {item["id"]: item for item in metadata["available_browsers"]}
 
-    assert metadata["browser_id"] == "ws://localhost:9222/devtools/browser/test"
+    assert metadata["browser_id"] == "chrome-cdp"
     assert metadata["browser_label"] == "Google Chrome (remote debugging) - Remote debugging allowed"
-    assert "ws://localhost:9222/devtools/browser/test" in advertised
+    assert advertised["chrome-cdp"]["cdp_endpoint"] == "ws://localhost:9222/devtools/browser/test"
     assert advertised["chrome:default"]["family"] == "chrome"
     assert advertised["chrome:profile_1"]["label"] == "Google Chrome - Profile 1"
+
+
+def test_discovered_remote_debugging_id_resolves_latest_endpoint(tmp_path: Path) -> None:
+    root = tmp_path / "google-chrome"
+    root.mkdir()
+    active_port = root / "DevToolsActivePort"
+    active_port.write_text("9222\n/devtools/browser/old\n", encoding="utf-8")
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=True),
+        candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", "/bin/chrome", root)],
+    )
+
+    selection = manager.hello_metadata()["browser_id"]
+    active_port.write_text("9333\n/devtools/browser/new\n", encoding="utf-8")
+    selected = manager.selected_profile(
+        profile_mode="existing",
+        browser_selection=selection,
+    )
+
+    assert selection == "chrome-cdp"
+    assert selected is not None
+    assert selected.cdp_endpoint == "ws://localhost:9333/devtools/browser/new"
 
 
 def test_browser_selection_accepts_family_id(tmp_path: Path) -> None:
@@ -640,7 +884,6 @@ def test_browser_selection_accepts_family_id(tmp_path: Path) -> None:
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", "/bin/chrome", root)],
-        playwright_available=False,
     )
 
     selected = manager.selected_profile(profile_mode="existing", browser_selection="chrome")
@@ -650,7 +893,7 @@ def test_browser_selection_accepts_family_id(tmp_path: Path) -> None:
     assert selected.cdp_endpoint == "ws://localhost:9222/devtools/browser/test"
 
 
-async def test_browser_selection_uses_advertised_profile_id(tmp_path: Path) -> None:
+async def test_browser_selection_uses_advertised_profile_id(tmp_path: Path, browser_context) -> None:
     root = tmp_path / "google-chrome"
     (root / "Default").mkdir(parents=True)
     (root / "Profile 1").mkdir()
@@ -659,8 +902,6 @@ async def test_browser_selection_uses_advertised_profile_id(tmp_path: Path) -> N
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", str(executable), root)],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(FakePlaywright()),
     )
 
     result = await manager.handle_op(
@@ -681,7 +922,6 @@ def test_browser_selection_accepts_explicit_cdp_endpoint() -> None:
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [],
-        playwright_available=False,
     )
 
     selected = manager.selected_profile(
@@ -691,15 +931,50 @@ def test_browser_selection_accepts_explicit_cdp_endpoint() -> None:
 
     assert selected is not None
     assert selected.family == "chrome-cdp"
+    assert selected.browser_id == "ws://127.0.0.1:9333/devtools/browser/test"
     assert selected.cdp_endpoint == "ws://127.0.0.1:9333/devtools/browser/test"
     assert manager.status_snapshot(profile=selected)["supported"] is True
+
+
+async def test_browser_prepare_waits_for_remote_debugging_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "google-chrome"
+    (root / "Default").mkdir(parents=True)
+    active_port = root / "DevToolsActivePort"
+    waits = []
+
+    async def fake_sleep(delay: float) -> None:
+        waits.append(delay)
+        active_port.write_text("9222\n/devtools/browser/ready\n", encoding="utf-8")
+
+    async def fake_ensure_started(session: HostBrowserSession) -> None:
+        session.context = object()
+
+    monkeypatch.setattr(host_browser_manager_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        host_browser_manager_module,
+        "remote_debugging_restriction_reason",
+        lambda profile: "waiting for remote debugging" if not profile.is_remote_debugging else "",
+    )
+    monkeypatch.setattr(HostBrowserSession, "ensure_started", fake_ensure_started)
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=True),
+        candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", "/bin/chrome", root)],
+    )
+
+    result = await manager.ensure_available(profile_mode="existing")
+
+    assert waits == [0.25]
+    assert result["browser_id"] == "chrome-cdp"
+    assert result["cdp_endpoint"] == "ws://localhost:9222/devtools/browser/ready"
 
 
 def test_browser_selection_accepts_cdp_discovery_address() -> None:
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [],
-        playwright_available=False,
     )
 
     selected = manager.selected_profile(
@@ -711,7 +986,7 @@ def test_browser_selection_accepts_cdp_discovery_address() -> None:
     assert selected.cdp_endpoint == "http://localhost:9333"
 
 
-async def test_unknown_browser_selection_does_not_fall_back_to_first_profile(tmp_path: Path) -> None:
+async def test_unknown_browser_selection_does_not_fall_back_to_first_profile(tmp_path: Path, browser_context) -> None:
     root = tmp_path / "google-chrome"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
@@ -719,8 +994,6 @@ async def test_unknown_browser_selection_does_not_fall_back_to_first_profile(tmp
     manager = HostBrowserManager(
         CLIConfig(host_browser_enabled=True),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", str(executable), root)],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(FakePlaywright()),
     )
 
     result = await manager.handle_op(
@@ -806,6 +1079,28 @@ def test_chromium_launch_args_use_wayland_only_without_x_display(
     assert "--ozone-platform=wayland" in args
 
 
+def test_windows_browser_version_uses_file_metadata_without_launching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host_browser_common.browser_major_version.cache_clear()
+    monkeypatch.setattr(host_browser_common.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        host_browser_common.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("Windows browser version lookup launched the browser"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32api",
+        SimpleNamespace(GetFileVersionInfo=lambda _path, _query: {"FileVersionMS": 152 << 16}),
+    )
+
+    try:
+        assert host_browser_common.browser_major_version("C:/Program Files/Browser/browser.exe") == 152
+    finally:
+        host_browser_common.browser_major_version.cache_clear()
+
+
 def test_remote_debugging_restriction_blocks_default_chrome_profile(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -820,7 +1115,7 @@ def test_remote_debugging_restriction_blocks_default_chrome_profile(
 
     reason = remote_debugging_restriction_reason(profile)
 
-    assert "blocks Playwright remote debugging" in reason
+    assert "blocks command-line remote debugging" in reason
     assert "chrome://inspect/#remote-debugging" in reason
     assert "Allow remote debugging for this browser instance" in reason
     assert "/browser profile chrome-a0 Default" in reason
@@ -858,7 +1153,6 @@ def test_selected_profile_keeps_existing_profile_as_default_when_restricted(
             BrowserCandidate("chrome", "Google Chrome", str(executable), default_root),
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), a0_root),
         ],
-        playwright_available=True,
     )
 
     selected = manager.selected_profile(profile_mode="existing")
@@ -888,7 +1182,6 @@ def test_agent_profile_mode_selects_supported_a0_profile_when_default_is_restric
             BrowserCandidate("chrome", "Google Chrome", str(executable), default_root),
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), a0_root),
         ],
-        playwright_available=True,
     )
 
     selected = manager.selected_profile(profile_mode="agent")
@@ -897,8 +1190,8 @@ def test_agent_profile_mode_selects_supported_a0_profile_when_default_is_restric
     assert selected.family == "chrome-a0"
 
 
-def test_hello_metadata_marks_missing_playwright_as_preparable(tmp_path: Path) -> None:
-    root = tmp_path / "Chrome"
+def test_hello_metadata_advertises_native_profile_support(tmp_path: Path) -> None:
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -912,17 +1205,15 @@ def test_hello_metadata_marks_missing_playwright_as_preparable(tmp_path: Path) -
         candidate_provider=lambda: [
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), root)
         ],
-        playwright_available=False,
     )
 
     metadata = manager.hello_metadata()
 
-    assert metadata["supported"] is False
+    assert metadata["supported"] is True
     assert metadata["can_prepare"] is True
-    assert metadata["can_repair"] is True
-    assert metadata["status"] == "unsupported"
-    assert "Browser support is incomplete" in metadata["support_reason"]
-    assert "Browser setup action" in metadata["support_reason"]
+    assert metadata["can_repair"] is False
+    assert metadata["contract_version"] == 3
+    assert "cdp" in metadata["features"]
 
 
 def test_hello_metadata_marks_restricted_saved_profile_as_preparable(
@@ -950,7 +1241,6 @@ def test_hello_metadata_marks_restricted_saved_profile_as_preparable(
             BrowserCandidate("chrome", "Google Chrome", str(executable), default_root),
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), managed_root),
         ],
-        playwright_available=True,
     )
 
     metadata = manager.hello_metadata()
@@ -961,12 +1251,11 @@ def test_hello_metadata_marks_restricted_saved_profile_as_preparable(
     assert "A0-controlled local profile" in metadata["support_reason"]
 
 
-async def test_host_browser_manager_dispatches_open_and_screenshot_artifact(tmp_path: Path) -> None:
-    root = tmp_path / "Chrome"
+async def test_host_browser_manager_dispatches_open_and_screenshot_artifact(tmp_path: Path, browser_context) -> None:
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
-    playwright = FakePlaywright()
     config = CLIConfig(
         host_browser_enabled=True,
         host_browser_family="chrome",
@@ -976,8 +1265,6 @@ async def test_host_browser_manager_dispatches_open_and_screenshot_artifact(tmp_
     manager = HostBrowserManager(
         config,
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", str(executable), root)],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(playwright),
     )
 
     opened = await manager.handle_op(
@@ -996,15 +1283,65 @@ async def test_host_browser_manager_dispatches_open_and_screenshot_artifact(tmp_
     assert artifact["data"]
     assert screenshot["result"]["ephemeral"] is True
     assert "host_path" not in screenshot["result"]
-    assert playwright.chromium.launch_kwargs["user_data_dir"] == str(root)
 
 
-async def test_host_browser_manager_uses_agent_zero_supplied_content_helper(tmp_path: Path) -> None:
-    root = tmp_path / "Chrome"
+async def test_parallel_host_browser_open_reuses_startup_blank_page(tmp_path: Path, browser_context) -> None:
+    initial_page = FakePage()
+    browser_context.pages.append(initial_page)
+    session = HostBrowserSession(
+        context_id="chat-1",
+        profile=BrowserProfile("chrome-a0", "Chrome", "/bin/chrome", tmp_path, "Default", "Default"),
+    )
+    urls = ["https://example.com/", "https://example.org/"]
+    try:
+        results = await asyncio.gather(*(session.open(url) for url in urls))
+
+        assert len({result["id"] for result in results}) == 2
+        assert len(browser_context.pages) == 2
+        assert {page.url for page in browser_context.pages} == set(urls)
+        assert session.pages[results[0]["id"]].page is initial_page
+    finally:
+        await session.close()
+
+
+async def test_host_browser_readiness_waits_for_helper_installation(tmp_path: Path, browser_context) -> None:
+    installing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def install_helper(**kwargs):
+        installing.set()
+        await release.wait()
+
+    browser_context.add_init_script = install_helper
+    session = HostBrowserSession(
+        context_id="chat-1",
+        profile=BrowserProfile("chrome-a0", "Chrome", "/bin/chrome", tmp_path, "Default", "Default"),
+    )
+    await session.set_dom_helper_source(MINIMAL_DOM_HELPER_SOURCE)
+    first = asyncio.create_task(session.ensure_started())
+    second = None
+    try:
+        await asyncio.wait_for(installing.wait(), timeout=2)
+        second = asyncio.create_task(session.ensure_started())
+        await asyncio.sleep(0)
+        assert not second.done()
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second else []))
+        await session.close()
+
+
+async def test_host_browser_rejects_oversized_screenshot_before_base64(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    browser_context,
+) -> None:
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
-    playwright = FakePlaywright()
+    monkeypatch.setattr(host_browser_session_module, "_SCREENSHOT_ARTIFACT_MAX_BYTES", 4)
+    monkeypatch.setattr(FakePage, "screenshot", lambda self, **kwargs: _oversized_screenshot(kwargs))
     manager = HostBrowserManager(
         CLIConfig(
             host_browser_enabled=True,
@@ -1013,8 +1350,37 @@ async def test_host_browser_manager_uses_agent_zero_supplied_content_helper(tmp_
             host_browser_profile_label="Default",
         ),
         candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", str(executable), root)],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(playwright),
+    )
+
+    await manager.handle_op(
+        {"op_id": "op-open", "context_id": "ctx-1", "action": "open", "url": "https://example.com/"}
+    )
+    result = await manager.handle_op(
+        {"op_id": "op-shot", "context_id": "ctx-1", "action": "screenshot", "browser_id": 1}
+    )
+
+    assert result["ok"] is False
+    assert result["code"] == "HOST_BROWSER_ERROR"
+    assert "too large" in result["error"]
+
+
+async def _oversized_screenshot(_kwargs: dict[str, object]) -> bytes:
+    return b"12345"
+
+
+async def test_host_browser_manager_uses_agent_zero_supplied_content_helper(tmp_path: Path, browser_context) -> None:
+    root = tmp_path / "ChromeData"
+    (root / "Default").mkdir(parents=True)
+    executable = tmp_path / "chrome"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    manager = HostBrowserManager(
+        CLIConfig(
+            host_browser_enabled=True,
+            host_browser_family="chrome",
+            host_browser_profile_path=str(root),
+            host_browser_profile_label="Default",
+        ),
+        candidate_provider=lambda: [BrowserCandidate("chrome", "Google Chrome", str(executable), root)],
     )
     dom_helper_hash = content_helper_sha256(MINIMAL_DOM_HELPER_SOURCE)
     helper_hash = content_helper_sha256(MINIMAL_CONTENT_HELPER_SOURCE)
@@ -1039,10 +1405,10 @@ async def test_host_browser_manager_uses_agent_zero_supplied_content_helper(tmp_
     assert opened["ok"] is True
     assert manager.metadata()["dom_helper_sha256"] == dom_helper_hash
     assert manager.metadata()["content_helper_sha256"] == helper_hash
-    assert MINIMAL_DOM_HELPER_SOURCE in playwright.chromium.context.init_scripts
-    assert MINIMAL_CONTENT_HELPER_SOURCE in playwright.chromium.context.init_scripts
-    dom_helper_index = playwright.chromium.context.init_scripts.index(MINIMAL_DOM_HELPER_SOURCE)
-    content_helper_index = playwright.chromium.context.init_scripts.index(
+    assert MINIMAL_DOM_HELPER_SOURCE in browser_context.init_scripts
+    assert MINIMAL_CONTENT_HELPER_SOURCE in browser_context.init_scripts
+    dom_helper_index = browser_context.init_scripts.index(MINIMAL_DOM_HELPER_SOURCE)
+    content_helper_index = browser_context.init_scripts.index(
         MINIMAL_CONTENT_HELPER_SOURCE
     )
     assert dom_helper_index < content_helper_index
@@ -1051,14 +1417,14 @@ async def test_host_browser_manager_uses_agent_zero_supplied_content_helper(tmp_
 async def test_relaunch_session_is_adopted_by_first_browser_context(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    browser_context,
 ) -> None:
     import agent_zero_cli.host_browser_common as host_browser_common_module
 
-    root = tmp_path / "Chrome"
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
-    playwright = FakePlaywright()
     manager = HostBrowserManager(
         CLIConfig(
             host_browser_enabled=True,
@@ -1069,8 +1435,6 @@ async def test_relaunch_session_is_adopted_by_first_browser_context(
         candidate_provider=lambda: [
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), root)
         ],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(playwright),
     )
     await manager.relaunch()
     monkeypatch.setattr(
@@ -1095,6 +1459,79 @@ async def test_relaunch_session_is_adopted_by_first_browser_context(
     assert manager._sessions["chat-1"].context_id == "chat-1"
 
 
+@pytest.mark.parametrize(
+    ("first_action", "second_action", "second_context"),
+    [
+        ("open", "open", "chat-1"),
+        ("ensure", "open", "chat-1"),
+        ("open", "ensure", "chat-1"),
+        ("ensure", "ensure", "chat-1"),
+        ("open", "open", "chat-2"),
+        ("open", "shutdown", "chat-1"),
+    ],
+)
+async def test_parallel_host_browser_startup_uses_one_profile_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first_action: str,
+    second_action: str,
+    second_context: str,
+) -> None:
+    launched = asyncio.Event()
+    release = asyncio.Event()
+    launches = []
+    context = FakeContext()
+
+    async def launch(adapter, session):
+        launches.append(session.profile)
+        launched.set()
+        await release.wait()
+        session.browser = session.context = context
+
+    monkeypatch.setattr(host_browser_session_module._CDPRuntimeAdapter, "_launch", launch)
+    executable = tmp_path / "chrome"
+    executable.touch()
+    profile = BrowserProfile("chrome-a0", "Chrome", str(executable), tmp_path, "Default", "Default")
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=True),
+        persist_enabled=False,
+        candidate_provider=lambda: [],
+    )
+    monkeypatch.setattr(manager, "selected_profile", lambda *args, **kwargs: profile)
+    monkeypatch.setattr(manager, "_auto_start_profile", lambda **kwargs: profile)
+    payload = {"context_id": "chat-1", "action": "open", "url": "https://example.com/"}
+    first = asyncio.create_task(manager.handle_op({**payload, "op_id": "first", "action": first_action}))
+    second = None
+    try:
+        await asyncio.wait_for(launched.wait(), timeout=2)
+        second = asyncio.create_task(
+            manager.close() if second_action == "shutdown" else manager.handle_op({
+                **payload, "op_id": "second", "action": second_action, "context_id": second_context,
+            })
+        )
+        await asyncio.sleep(0)
+        release.set()
+        first_result, second_result = await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+
+        assert len(launches) == 1
+        if second_action == "shutdown":
+            assert manager._sessions == {}
+            assert context.closed
+            return
+        assert first_result["ok"] is True
+        if second_context == "chat-1":
+            assert second_result["ok"] is True
+            if second_action == "open":
+                assert second_result["result"]["state"]["currentUrl"] == payload["url"]
+        else:
+            assert second_result["code"] == "HOST_BROWSER_CONTEXT_ACTIVE"
+            assert second_context not in manager._sessions
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+        await manager.close()
+
+
 async def test_remote_debugging_session_attaches_without_closing_user_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1103,6 +1540,7 @@ async def test_remote_debugging_session_attaches_without_closing_user_context(
     instances = []
 
     class FakeCDPConnection:
+        is_connected = True
         def __init__(self, endpoint: str) -> None:
             self.endpoint = endpoint
             self.closed = False
@@ -1123,6 +1561,8 @@ async def test_remote_debugging_session_attaches_without_closing_user_context(
             timeout: float = 30.0,
         ) -> dict[str, object]:
             del session_id, timeout
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"targetId": "target-1", "url": "https://example.com/", "title": "Example"}}
             if method == "Target.getTargets":
                 return {
                     "targetInfos": [
@@ -1135,6 +1575,8 @@ async def test_remote_debugging_session_attaches_without_closing_user_context(
                 return {}
             if method == "Runtime.evaluate":
                 expression = str((params or {}).get("expression") or "")
+                if "document.readyState" in expression:
+                    return {"result": {"type": "string", "value": "complete"}}
                 if "location.href" in expression:
                     return {"result": {"type": "string", "value": "https://example.com/"}}
                 if "document.title" in expression:
@@ -1182,7 +1624,7 @@ async def test_remote_debugging_connection_failure_reports_enable_hint(
             instances.append(self)
 
         async def connect(self) -> None:
-            raise OSError("connect failed")
+            raise TimeoutError
 
         async def close(self) -> None:
             self.closed = True
@@ -1205,8 +1647,71 @@ async def test_remote_debugging_connection_failure_reports_enable_hint(
     message = str(excinfo.value)
     assert "chrome://inspect/#remote-debugging" in message
     assert "Allow remote debugging for this browser instance" in message
-    assert "connect failed" in message
+    assert "TimeoutError" in message
     assert instances[0].closed is True
+
+
+async def test_remote_debugging_connection_retries_changed_active_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import agent_zero_cli.host_browser_session as host_browser_session_module
+
+    root = tmp_path / "google-chrome"
+    root.mkdir()
+    active_port = root / "DevToolsActivePort"
+    active_port.write_text("9222\n/devtools/browser/old\n", encoding="utf-8")
+    instances = []
+
+    class RefreshingCDPConnection:
+        is_connected = True
+        def __init__(self, endpoint: str) -> None:
+            self.endpoint = endpoint
+            self.closed = False
+            instances.append(self)
+
+        async def connect(self) -> None:
+            if len(instances) == 1:
+                active_port.write_text("9333\n/devtools/browser/new\n", encoding="utf-8")
+                raise OSError("endpoint changed")
+
+        async def close(self) -> None:
+            self.closed = True
+
+        async def command(
+            self,
+            method: str,
+            params: dict[str, object] | None = None,
+            *,
+            session_id: str | None = None,
+            timeout: float = 30.0,
+        ) -> dict[str, object]:
+            del params, session_id, timeout
+            if method == "Target.getTargets":
+                return {"targetInfos": []}
+            return {}
+
+    monkeypatch.setattr(host_browser_session_module, "CDPConnection", RefreshingCDPConnection)
+    profile = BrowserProfile(
+        "chrome-cdp",
+        "Chrome (remote debugging)",
+        "",
+        root,
+        "localhost:9222",
+        "Remote debugging allowed",
+        cdp_endpoint="ws://localhost:9222/devtools/browser/old",
+    )
+    session = HostBrowserSession(context_id="ctx-cdp-refresh", profile=profile)
+
+    await session.ensure_started()
+    await session.close()
+
+    assert [instance.endpoint for instance in instances] == [
+        "ws://localhost:9222/devtools/browser/old",
+        "ws://localhost:9333/devtools/browser/new",
+    ]
+    assert instances[0].closed is True
+    assert session.profile.cdp_endpoint == "ws://localhost:9333/devtools/browser/new"
 
 
 async def test_remote_debugging_session_opens_lists_and_reads_content(
@@ -1217,6 +1722,7 @@ async def test_remote_debugging_session_opens_lists_and_reads_content(
     instances = []
 
     class FakeCDPConnection:
+        is_connected = True
         def __init__(self, endpoint: str) -> None:
             self.endpoint = endpoint
             self.closed = False
@@ -1241,6 +1747,8 @@ async def test_remote_debugging_session_opens_lists_and_reads_content(
         ) -> dict[str, object]:
             del timeout
             params = params or {}
+            if method == "Target.getTargetInfo":
+                return {"targetInfo": {"url": self.targets[params["targetId"]]["url"], "title": "Example"}}
             if method == "Target.getTargets":
                 return {
                     "targetInfos": [
@@ -1265,7 +1773,7 @@ async def test_remote_debugging_session_opens_lists_and_reads_content(
                 target_id = str(params.get("targetId") or "")
                 self.closed_targets.append(target_id)
                 self.targets.pop(target_id, None)
-                return {}
+                return {"success": True}
             if method in {"Page.enable", "Runtime.enable", "Page.addScriptToEvaluateOnNewDocument"}:
                 return {}
             if method == "Page.navigate":
@@ -1276,6 +1784,8 @@ async def test_remote_debugging_session_opens_lists_and_reads_content(
                 expression = str(params.get("expression") or "")
                 target_id = self.sessions[str(session_id)]
                 url = self.targets[target_id]["url"]
+                if "document.readyState" in expression:
+                    return {"result": {"type": "string", "value": "complete"}}
                 if "location.href" in expression:
                     return {"result": {"type": "string", "value": url}}
                 if "document.title" in expression:
@@ -1319,19 +1829,19 @@ async def test_remote_debugging_session_opens_lists_and_reads_content(
     assert reopened["reused"] is True
     assert content == {"document": "[button 1] Continue"}
     assert listed["browsers"][0]["content"] == {"document": "[button 1] Continue"}
-    assert closed == {"browsers": [], "last_interacted_browser_id": None}
+    assert closed == {"closed": opened["id"]}
     assert instances[0].closed_targets == ["target-1"]
     assert instances[0].closed is True
 
 
 async def test_remote_ensure_respects_disabled_state_while_local_preparation_can_enable(
     tmp_path: Path,
+    browser_context,
 ) -> None:
-    root = tmp_path / "Chrome"
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
-    playwright = FakePlaywright()
     manager = HostBrowserManager(
         CLIConfig(
             host_browser_enabled=False,
@@ -1342,8 +1852,6 @@ async def test_remote_ensure_respects_disabled_state_while_local_preparation_can
         candidate_provider=lambda: [
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), root)
         ],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(playwright),
     )
 
     remote_result = await manager.handle_op(
@@ -1357,6 +1865,8 @@ async def test_remote_ensure_respects_disabled_state_while_local_preparation_can
 
     assert remote_result["ok"] is False
     assert remote_result["code"] == "HOST_BROWSER_DISABLED"
+    raw = await manager.handle_op({"op_id": "raw", "action": "cdp", "cdp_method": "Browser.getVersion"})
+    assert raw["code"] == "HOST_BROWSER_DISABLED"
     assert manager.enabled is False
     assert manager._sessions == {}
 
@@ -1370,6 +1880,7 @@ async def test_remote_ensure_respects_disabled_state_while_local_preparation_can
 async def test_ensure_existing_mode_reports_restricted_saved_profile(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    browser_context,
 ) -> None:
     import agent_zero_cli.host_browser_common as host_browser_common_module
 
@@ -1392,8 +1903,6 @@ async def test_ensure_existing_mode_reports_restricted_saved_profile(
             BrowserCandidate("chrome", "Google Chrome", str(executable), default_root),
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), managed_root),
         ],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(FakePlaywright()),
     )
 
     result = await manager.handle_op(
@@ -1415,6 +1924,7 @@ async def test_ensure_existing_mode_reports_restricted_saved_profile(
 async def test_ensure_agent_mode_auto_selects_supported_managed_profile(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    browser_context,
 ) -> None:
     import agent_zero_cli.host_browser_common as host_browser_common_module
 
@@ -1437,8 +1947,6 @@ async def test_ensure_agent_mode_auto_selects_supported_managed_profile(
             BrowserCandidate("chrome", "Google Chrome", str(executable), default_root),
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), managed_root),
         ],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(FakePlaywright()),
     )
 
     result = await manager.handle_op(
@@ -1456,17 +1964,19 @@ async def test_ensure_agent_mode_auto_selects_supported_managed_profile(
     assert manager.config.host_browser_profile_path == str(managed_root)
 
 
+@pytest.mark.parametrize("has_other_profile", [False, True])
 async def test_locked_profile_owned_by_active_context_reports_context_conflict(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    has_other_profile: bool,
+    browser_context,
 ) -> None:
     import agent_zero_cli.host_browser_common as host_browser_common_module
 
-    root = tmp_path / "Chrome"
+    root = tmp_path / "ChromeData"
     (root / "Default").mkdir(parents=True)
     executable = tmp_path / "chrome"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
-    playwright = FakePlaywright()
     manager = HostBrowserManager(
         CLIConfig(
             host_browser_enabled=True,
@@ -1477,8 +1987,6 @@ async def test_locked_profile_owned_by_active_context_reports_context_conflict(
         candidate_provider=lambda: [
             BrowserCandidate("chrome-a0", "Google Chrome (A0 controlled profile)", str(executable), root)
         ],
-        playwright_available=True,
-        playwright_starter=lambda: FakeStarter(playwright),
     )
     await manager.handle_op(
         {
@@ -1489,6 +1997,13 @@ async def test_locked_profile_owned_by_active_context_reports_context_conflict(
             "profile_mode": "agent",
         }
     )
+    other_context = FakeContext()
+    if has_other_profile:
+        manager._sessions["chat-2"] = HostBrowserSession(
+            context_id="chat-2",
+            profile=BrowserProfile("chrome-a0", "Chrome", str(executable), tmp_path / "other", "Default", "Default"),
+            context=other_context,
+        )
     monkeypatch.setattr(
         host_browser_common_module,
         "profile_lock_state",
@@ -1508,29 +2023,123 @@ async def test_locked_profile_owned_by_active_context_reports_context_conflict(
     assert result["ok"] is False
     assert result["code"] == "HOST_BROWSER_CONTEXT_ACTIVE"
     assert result["result"]["active_context"] == "chat-1"
+    if has_other_profile:
+        assert manager._sessions["chat-2"].context is other_context
+        assert other_context.closed is False
 
 
-async def test_host_browser_session_stops_playwright_after_launch_failure(tmp_path: Path) -> None:
-    class FailingChromium(FakeChromium):
-        async def launch_persistent_context(self, **kwargs: object) -> FakeContext:
-            self.launch_kwargs = dict(kwargs)
-            raise RuntimeError("launch boom")
-
-    playwright = FakePlaywright()
-    playwright.chromium = FailingChromium()
+async def test_host_browser_session_cleans_up_after_launch_failure(tmp_path, monkeypatch) -> None:
     profile = BrowserProfile("chrome", "Chrome", "/bin/chrome", tmp_path, "Default", "Default")
-    session = HostBrowserSession(
-        context_id="ctx-launch-failure",
-        profile=profile,
-        playwright_starter=lambda: FakeStarter(playwright),
+    process = SimpleNamespace(returncode=3)
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    session = HostBrowserSession("ctx-launch-failure", profile)
+    with pytest.raises(RuntimeError, match="exited during startup"):
+        await session.ensure_started()
+    args = spawn.await_args.args
+    assert f"--user-data-dir={tmp_path}" in args
+    assert "--remote-debugging-address=127.0.0.1" in args and "--remote-debugging-port=0" in args
+    assert session.process is session.context is None
+
+
+@pytest.mark.parametrize(
+    ("family", "expected_url"),
+    [
+        ("chrome", "chrome://inspect/#remote-debugging"),
+        ("opera", "opera://inspect/#remote-debugging"),
+        ("edge", "edge://inspect/#remote-debugging"),
+    ],
+)
+async def test_host_browser_opens_allowlisted_remote_debugging_page_while_disabled(
+    family: str,
+    expected_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    launched: list[list[str]] = []
+    monkeypatch.setattr(host_browser_manager_module.platform, "system", lambda: "Linux")
+    candidates = [
+        BrowserCandidate(name, name.title(), str(tmp_path / name), tmp_path / name)
+        for name in ("chrome", "opera", "edge")
+    ]
+    monkeypatch.setattr(
+        host_browser_manager_module.subprocess,
+        "Popen",
+        lambda command, **_kwargs: launched.append(command),
+    )
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=False),
+        candidate_provider=lambda: candidates,
     )
 
-    with pytest.raises(RuntimeError, match="launch boom"):
-        await session.ensure_started()
+    result = await manager.handle_op(
+        {
+            "op_id": f"open-{family}-setup",
+            "action": "open_remote_debugging",
+            "browser_family": family,
+        }
+    )
 
-    assert playwright.stopped is True
-    assert session.playwright is None
-    assert session.context is None
+    assert result["ok"] is True
+    assert result["result"]["url"] == expected_url
+    assert launched == [[str(tmp_path / family), expected_url]]
+
+
+async def test_host_browser_uses_macos_open_for_internal_setup_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    launched: list[list[str]] = []
+    monkeypatch.setattr(host_browser_manager_module.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(
+        host_browser_manager_module.subprocess,
+        "Popen",
+        lambda command, **_kwargs: launched.append(command),
+    )
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=False),
+        candidate_provider=lambda: [
+            BrowserCandidate("chrome", "Google Chrome", str(tmp_path / "chrome"), tmp_path)
+        ],
+    )
+
+    result = await manager.handle_op(
+        {
+            "op_id": "open-chrome-setup-macos",
+            "action": "open_remote_debugging",
+            "browser_family": "chrome",
+        }
+    )
+
+    assert result["ok"] is True
+    assert launched == [
+        [
+            "/usr/bin/open",
+            "-a",
+            "Google Chrome",
+            "chrome://inspect/#remote-debugging",
+        ]
+    ]
+
+
+async def test_host_browser_rejects_arbitrary_remote_debugging_target(tmp_path: Path) -> None:
+    manager = HostBrowserManager(
+        CLIConfig(host_browser_enabled=False),
+        candidate_provider=lambda: [
+            BrowserCandidate("chrome", "Google Chrome", str(tmp_path / "chrome"), tmp_path)
+        ],
+    )
+
+    result = await manager.handle_op(
+        {
+            "op_id": "open-arbitrary-setup",
+            "action": "open_remote_debugging",
+            "browser_family": "chrome --arbitrary-flag",
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["code"] == "HOST_BROWSER_SETUP_UNSUPPORTED"
 
 
 async def test_set_checked_dispatch_parses_false_string(tmp_path: Path) -> None:
@@ -1552,7 +2161,7 @@ async def test_set_checked_dispatch_parses_false_string(tmp_path: Path) -> None:
 
 
 async def test_manager_preserves_error_payload_shape_for_unknown_action(tmp_path: Path) -> None:
-    manager = HostBrowserManager(CLIConfig(host_browser_enabled=True), playwright_available=True)
+    manager = HostBrowserManager(CLIConfig(host_browser_enabled=True))
 
     result = await manager.handle_op(
         {"op_id": "op-unknown", "context_id": "ctx-error-shape", "action": "dance"}
@@ -1593,7 +2202,7 @@ async def test_goto_surfaces_navigation_failures(tmp_path: Path) -> None:
 async def test_manager_recreates_session_when_profile_changes(tmp_path: Path) -> None:
     profile_one = BrowserProfile("chrome", "Chrome", "/bin/chrome", tmp_path / "one", "Default", "One")
     profile_two = BrowserProfile("chrome", "Chrome", "/bin/chrome", tmp_path / "two", "Default", "Two")
-    manager = HostBrowserManager(CLIConfig(host_browser_enabled=True), playwright_available=True)
+    manager = HostBrowserManager(CLIConfig(host_browser_enabled=True))
     session_one = await manager._session("ctx-profile", profile=profile_one)
     closed = False
 
@@ -1610,98 +2219,364 @@ async def test_manager_recreates_session_when_profile_changes(tmp_path: Path) ->
     assert session_two.profile == profile_two
 
 
-async def test_host_browser_manager_can_repair_missing_playwright(tmp_path: Path) -> None:
-    del tmp_path
-    calls: list[list[str]] = []
-
-    async def fake_installer(command: list[str]) -> tuple[int, str]:
-        calls.append(command)
-        manager._playwright_available = True
-        return 0, "installed"
-
-    manager = HostBrowserManager(
-        CLIConfig(host_browser_enabled=True),
-        playwright_available=False,
-        playwright_installer=fake_installer,
-    )
-
-    result = await manager.ensure_playwright_dependency()
-
-    assert result["installed"] is True
-    assert calls == [manager.playwright_install_command()]
-    assert manager.has_playwright_dependency() is True
-
-
-async def test_browser_preparation_repairs_playwright_before_reporting_no_browser() -> None:
-    calls: list[list[str]] = []
-
-    async def fake_installer(command: list[str]) -> tuple[int, str]:
-        calls.append(command)
-        manager._playwright_available = True
-        return 0, "installed"
-
-    manager = HostBrowserManager(
-        CLIConfig(host_browser_enabled=True),
-        candidate_provider=lambda: [],
-        playwright_available=False,
-        playwright_installer=fake_installer,
-    )
-
-    metadata = manager.hello_metadata(profile_mode="existing")
-    assert metadata["can_prepare"] is False
-    assert metadata["can_repair"] is True
-
-    with pytest.raises(RuntimeError, match="No Chromium-family browser profile"):
-        await manager.ensure_available(profile_mode="existing")
-
-    assert calls == [manager.playwright_install_command()]
-    assert manager.hello_metadata(profile_mode="existing")["can_repair"] is False
+async def test_browser_file_scope_applies_to_direct_and_multi(monkeypatch, tmp_path):
+    root = tmp_path / "shared"
+    root.mkdir()
+    outside = tmp_path / "other"
+    outside.write_bytes(b"fixture")
+    workspace = RemoteFileUtility(scan_root=str(root))
+    session = HostBrowserSession("chat", profile=None)
+    monkeypatch.setattr(session, "ensure_started", AsyncMock())
+    page = FakePage()
+    session.pages[1] = host_browser_session_module.HostBrowserPage(1, page)
+    monkeypatch.setattr(session, "_state", AsyncMock(return_value={"id": 1}))
+    calls = [
+        {"action": "upload_file", "browser_id": 1, "ref": 1, "path": str(outside)},
+        {"action": "screenshot", "browser_id": 1, "path": str(outside)},
+    ]
+    for op in calls:
+        with pytest.raises(PermissionError, match="Files folder"):
+            await session.dispatch(op)
+    session.file_workspace = lambda: workspace
+    assert all(not item["ok"] for item in await session.multi(calls))
+    workspace.set_write_enabled(False)
+    with pytest.raises(PermissionError, match="writes are disabled"):
+        await session.dispatch({"action": "screenshot", "browser_id": 1, "path": "proof.png"})
+    session.file_workspace = lambda: None
+    assert (await session.dispatch({"action": "screenshot", "browser_id": 1}))["ephemeral"]
+    assert outside.read_bytes() == b"fixture" and list(root.iterdir()) == []
 
 
-async def test_host_browser_manager_bootstraps_pip_when_uv_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pip_command = [host_browser_manager_module.sys.executable, "-m", "pip", "install", "playwright"]
-    ensurepip_command = [host_browser_manager_module.sys.executable, "-m", "ensurepip", "--upgrade"]
-    calls: list[list[str]] = []
+@pytest.mark.parametrize("while_claiming", [False, True])
+def test_owned_marker_retirement_preserves_replacement(tmp_path, monkeypatch, while_claiming):
+    marker = tmp_path / "DevToolsActivePort"
+    marker.write_text("43500\n/devtools/browser/old")
+    identity = host_browser_session_module._marker_identity(marker)
+    endpoint = remote_debugging_endpoint_from_active_port_file(marker)
+    replacement = tmp_path / "replacement"
+    replacement.write_text("43501\n/devtools/browser/new")
+    if while_claiming:
+        replace = Path.replace
 
-    async def fake_installer(command: list[str]) -> tuple[int, str]:
-        calls.append(command)
-        if command == pip_command and calls.count(pip_command) == 1:
-            return 1, "No module named pip"
-        if command == ensurepip_command:
-            return 0, "pip installed"
-        manager._playwright_available = True
-        return 0, "installed"
+        def switch(source, target):
+            if source == marker:
+                replace(replacement, marker)
+            return replace(source, target)
 
-    monkeypatch.setattr(
-        host_browser_manager_module,
-        "playwright_python_install_commands",
-        lambda python_executable: [[python_executable, "-m", "pip", "install", "playwright"]],
-    )
-    manager = HostBrowserManager(
-        CLIConfig(host_browser_enabled=True),
-        playwright_available=False,
-        playwright_installer=fake_installer,
-    )
-
-    result = await manager.ensure_playwright_dependency()
-
-    assert result["installed"] is True
-    assert calls == [pip_command, ensurepip_command, pip_command]
-    assert manager.has_playwright_dependency() is True
+        monkeypatch.setattr(Path, "replace", switch)
+    else:
+        replacement.replace(marker)
+    host_browser_session_module._retire_owned_marker(tmp_path, identity, endpoint)
+    assert marker.read_text() == "43501\n/devtools/browser/new"
 
 
-async def test_host_browser_manager_reports_repair_failure() -> None:
-    async def fake_installer(command: list[str]) -> tuple[int, str]:
-        del command
-        return 2, "boom"
+def test_session_browser_uses_live_gateway_file_and_write_scopes(tmp_path):
+    from agent_zero_cli.session import ConnectorSession
 
-    manager = HostBrowserManager(
-        CLIConfig(host_browser_enabled=True),
-        playwright_available=False,
-        playwright_installer=fake_installer,
-    )
+    config = CLIConfig(host_browser_enabled=True)
+    manager = HostBrowserManager(config)
+    session = ConnectorSession(config, workspace=tmp_path, host_browser_manager=manager,
+                               gateway={"scopes": {"browser": True, "files": False, "file_write": False}})
+    assert manager.file_workspace() is None
+    session.gateway["scopes"] = {"browser": True, "files": True, "file_write": False}
+    session._apply_scope_state()
+    assert manager.file_workspace() is session.remote_files and not session.remote_files.allow_writes
+    session.gateway["scopes"]["file_write"] = True
+    session._apply_scope_state()
+    assert manager.file_workspace().allow_writes
 
-    with pytest.raises(RuntimeError, match="install failed"):
-        await manager.ensure_playwright_dependency()
+
+def test_browser_upload_snapshots_keep_selected_bytes(tmp_path):
+    from threading import Event
+    from agent_zero_cli.host_browser_files import snapshot_uploads
+
+    root = tmp_path / "shared"
+    root.mkdir()
+    snapshots = tmp_path / "staged"
+    snapshots.mkdir()
+    source = root / "note.txt"
+    source.write_text("chosen")
+    workspace = RemoteFileUtility(scan_root=str(root))
+    (selected,), _ = snapshot_uploads(workspace, ["note.txt"], snapshots, 8192, Event())
+    source.write_text("later edit")
+    assert Path(selected).name == source.name and Path(selected).read_text() == "chosen"
+    if os.name != "nt":
+        link = root / "link"
+        link.symlink_to(tmp_path / "staged", target_is_directory=True)
+        with pytest.raises(PermissionError):
+            snapshot_uploads(workspace, ["link/0/note.txt"], snapshots, 8192, Event())
+
+
+async def test_snapshot_budget_is_shared_across_concurrent_uploads(tmp_path, monkeypatch):
+    from agent_zero_cli import host_browser_files as files
+
+    monkeypatch.setattr(files, "MAX_BYTES", 8192)
+    workspace = RemoteFileUtility(scan_root=str(tmp_path))
+    (tmp_path / "file").write_bytes(b"a" * 5000)
+    store = files.UploadSnapshots()
+    received = []
+
+    async def transfer(paths):
+        received.extend(map(Path, paths))
+
+    async def upload(tab):
+        await store.attach(tab, workspace, ["file"], lambda: None, transfer)
+
+    try:
+        results = await asyncio.gather(upload(1), upload(2), return_exceptions=True)
+        assert results[0] is None and isinstance(results[1], ValueError)
+        assert len(received) == 1 and received[0].stat().st_size == 5000
+        await store.release(1)
+        assert not received[0].exists()
+        await upload(2)
+        assert received[1].is_file()
+        store.sync_workspace(RemoteFileUtility(scan_root=str(tmp_path / "different")))
+        assert not received[1].exists()
+    finally:
+        await store.release()
+
+
+async def test_files_revocation_clears_accepted_and_inflight_uploads(tmp_path, monkeypatch):
+    from threading import Event
+    from agent_zero_cli import host_browser_files as files
+    from agent_zero_cli.session import ConnectorSession
+
+    config = CLIConfig(host_browser_enabled=True)
+    manager = HostBrowserManager(config, persist_enabled=False)
+    gateway = ConnectorSession(config, workspace=tmp_path, host_browser_manager=manager,
+                               gateway={"scopes": {"browser": True, "files": True}})
+    browser = HostBrowserSession("chat", profile=None, file_workspace=manager.file_workspace)
+    manager._sessions["chat"] = browser
+    (tmp_path / "note").write_text("held")
+    retained = []
+
+    async def receive(paths):
+        retained.extend(map(Path, paths))
+
+    await browser._uploads.attach(1, gateway.remote_files, ["note"], lambda: None, receive)
+    started, resume = Event(), Event()
+    copy = files.snapshot_uploads
+
+    def delayed(*args):
+        started.set()
+        assert resume.wait(3)
+        return copy(*args)
+
+    monkeypatch.setattr(files, "snapshot_uploads", delayed)
+    upload = asyncio.create_task(browser._uploads.attach(2, gateway.remote_files, ["note"], lambda: None, receive))
+    assert await asyncio.to_thread(started.wait, 2)
+    try:
+        revoke = asyncio.create_task(gateway.replace_gateway_scopes({"files": False, "browser": True}))
+        async with asyncio.timeout(2):
+            while retained[0].exists():
+                await asyncio.sleep(0.01)
+    finally:
+        resume.set()
+    with pytest.raises(PermissionError, match="revoked"):
+        await upload
+    await revoke
+    assert manager.file_workspace() is None and len(retained) == 1
+
+
+def test_growing_upload_cannot_write_past_remaining_budget(tmp_path, monkeypatch):
+    from threading import Event
+    from agent_zero_cli import host_browser_files as files
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    source = shared / "file"
+    source.write_bytes(b"a")
+    output = tmp_path / "partial"
+    output.mkdir()
+    original_open = files.open_regular
+
+    def open_growing(*args):
+        stream = original_open(*args)
+        read = stream.read
+        def grow(size):
+            with source.open("ab") as append:
+                append.write(b"x" * 8192)
+            return read(size)
+        stream.read = grow
+        return stream
+
+    monkeypatch.setattr(files, "open_regular", open_growing)
+    with pytest.raises(ValueError, match="session budget"):
+        files.snapshot_uploads(RemoteFileUtility(scan_root=str(shared)), ["file"], output, 4096, Event())
+    assert (output / "0/file").stat().st_size <= 4096
+
+
+@pytest.mark.skipif(not os.environ.get("A0_TEST_CHROMIUM"), reason="set A0_TEST_CHROMIUM to run a headed Chromium")
+async def test_native_chromium_profile_and_attach(tmp_path: Path, monkeypatch) -> None:
+    from aiohttp import web
+    from PIL import Image
+    from io import BytesIO
+
+    app = web.Application()
+
+    async def index(request):
+        return web.Response(text='<title>CDP check</title><input id="text"><input type="file" id="file"><input type="file" id="second">'
+                                 '<div style="height:3200px"></div>', content_type="text/html")
+
+    app.router.add_get("/{page}", index)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    origin = f"http://127.0.0.1:{runner.addresses[0][1]}"
+    profile = BrowserProfile("chrome-a0", "Chrome", os.environ["A0_TEST_CHROMIUM"], tmp_path, "Default", "Test")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    workspace = RemoteFileUtility(scan_root=str(shared))
+    owner = HostBrowserSession("owned", profile, file_workspace=lambda: workspace)
+    try:
+        opened = await owner.open(origin + "/first")
+        browser_id = opened["id"]
+        assert opened["state"]["title"] == "CDP check"
+        process = owner.process
+        assert process is not None
+        marker = tmp_path / "DevToolsActivePort"
+        assert marker.is_file()
+        for script in ("() => 7", "(async () => 7)", "function () {return 7}", "(() => 7)()"):
+            assert (await owner.evaluate(browser_id, script))["result"] == 7
+        for suffix in ("", ";"):
+            result = await owner.evaluate(browser_id,
+                "(() => {globalThis.runs = (globalThis.runs || 0) + 1; return {count: runs}})()" + suffix)
+            assert result["result"] == {"count": 2 if suffix else 1}
+        await owner.evaluate(browser_id, "document.querySelector('#text').focus()")
+        await owner.keyboard(browser_id, text="replace me")
+        await owner.key_chord(browser_id, ["Control", "a"])
+        await owner.keyboard(browser_id, text="typed")
+        assert (await owner.evaluate(browser_id, "document.querySelector('#text').value"))["result"] == "typed"
+
+        upload = shared / "upload.txt"
+        upload.write_text("CDP upload", encoding="utf-8")
+        await owner.set_content_helper_source("""
+            globalThis.__spaceBrowserPageContent__ = {
+                ready: () => true, capture: () => ({version: 1}), fileInputFor: () => ({selector: "#file"}),
+                fileInputElementFor: ref => document.querySelector(ref === 2 ? "#second" : "#file")
+            }
+        """)
+        staged = []
+        page_type = type(owner.pages[browser_id].page)
+        set_files = page_type.upload_files
+        async def record_files(page, ref, selector, paths):
+            staged.extend(map(Path, paths))
+            await set_files(page, ref, selector, paths)
+        monkeypatch.setattr(page_type, "upload_files", record_files)
+        attached_file = await owner.upload_file(browser_id, 1, str(upload))
+        assert attached_file["action"]["files"] == ["upload.txt"]
+        second_input = shared / "second.txt"
+        second_input.write_text("second")
+        await owner.upload_file(browser_id, 2, str(second_input))
+        assert (await owner.evaluate(browser_id, "document.querySelector('#file').files[0].name"))["result"] == upload.name
+        upload.unlink()
+        assert (await owner.evaluate(browser_id, "document.querySelector('#file').files[0].text()"))["result"] == "CDP upload"
+        another = (await owner.open(origin + "/uploads"))["id"]
+        await owner.upload_file(another, 1, "second.txt")
+        assert all(file.is_file() for file in staged)
+        await owner.close_browser(another)
+        assert not staged[2].exists() and all(file.is_file() for file in staged[:2])
+
+        oversize = shared / "oversize"
+        with oversize.open("wb") as stream:
+            stream.truncate(100 * 1024 * 1024 + 1)
+        with pytest.raises(ValueError, match="session budget"):
+            await owner.upload_file(browser_id, 1, "oversize")
+        owner.file_workspace = lambda: None
+        await owner.state(browser_id)
+        assert not any(file.exists() for file in staged)
+        owner.file_workspace = lambda: workspace
+        assert (await owner.content(browser_id))["version"] == 1
+        await owner.set_content_helper_source("""
+            globalThis.__spaceBrowserPageContent__ = {ready: () => true, capture: () => ({version: 2})}
+        """)
+        assert (await owner.content(browser_id))["version"] == 2
+        saved = await owner.screenshot_file(browser_id, path="images/proof.png", image_format="jpeg")
+        assert Path(saved["host_path"]).read_bytes().startswith(b"\x89PNG")
+        replaced = await owner.screenshot_file(browser_id, path="images/proof.png")
+        assert replaced["host_path"] == saved["host_path"]
+        workspace.set_write_enabled(False)
+        with pytest.raises(PermissionError, match="writes are disabled"):
+            await owner.screenshot_file(browser_id, path="images/other.png")
+        captures = await owner.dispatch({"action": "multi", "calls": [
+            {"action": "screenshot", "browser_id": browser_id, "image_format": "png"},
+            {"action": "screenshot_file", "browser_id": browser_id},
+        ]})
+        for capture, fmt, suffix in zip(captures, ["png", "jpeg"], [".png", ".jpg"], strict=True):
+            assert capture["ok"]
+            result = capture["result"]
+            artifact = result["artifact"]
+            assert result["ephemeral"] and "host_path" not in result
+            assert artifact["filename"].endswith(suffix)
+            assert artifact["mime"] == result["mime"] == f"image/{fmt}"
+            assert Image.open(BytesIO(base64.b64decode(artifact["data"]))).format == fmt.upper()
+        shot = await owner.screenshot_file(browser_id, full_page=True)
+        assert Image.open(BytesIO(base64.b64decode(shot["artifact"]["data"]))).height >= 3200
+        assert (await owner.navigate(browser_id, origin + "/second"))["currentUrl"].endswith("/second")
+        back = await owner.back(browser_id)
+        assert back["currentUrl"].endswith("/first") and back["canGoForward"]
+        assert (await owner.forward(browser_id))["currentUrl"].endswith("/second")
+
+        page = owner.pages[browser_id].page
+        await page.evaluate("setTimeout(() => alert('Temporary test dialog'), 50); true")
+        await asyncio.sleep(0.15)
+        try:
+            during_dialog = await asyncio.wait_for(owner.open(origin + "/unrelated"), 4)
+            assert during_dialog["state"]["title"] == "CDP check"
+            assert await owner.close_browser(during_dialog["id"]) == {"closed": during_dialog["id"]}
+        finally:
+            await page.send("Page.handleJavaScriptDialog", {"accept": False})
+        external = (await owner.open(origin + "/manual-close"))["id"]
+        await owner.browser.command("Target.closeTarget", {"targetId": owner.pages[external].page.target_id})
+        async with asyncio.timeout(2):
+            while external in owner.pages:
+                await asyncio.sleep(0.01)
+        with pytest.raises(KeyError):
+            await owner.state(external)
+
+        attached = HostBrowserSession("attached", BrowserProfile(
+            "chrome-cdp", "Chrome", "", Path(), "localhost", "Test", cdp_endpoint=owner.browser.endpoint
+        ))
+        try:
+            assert any(item["title"] == "CDP check" for item in (await attached.list())["browsers"])
+            assert (await attached.open(origin + "/second"))["reused"]
+            version = await owner.dispatch({"action": "cdp", "cdp_method": "Browser.getVersion"})
+            assert version["result"]["product"]
+            enabled = await owner.cdp({"cdp_method": "Runtime.enable", "browser_id": browser_id})
+            sid = enabled["session_id"]
+            await owner.cdp({"cdp_method": "Runtime.evaluate", "session_id": sid,
+                             "params": {"expression": "console.log('host-cdp-regression')"}})
+            events = (await owner.cdp({}))["events"]
+            assert any(event["method"] == "Runtime.consoleAPICalled" and event["sessionId"] == sid
+                       and event["params"]["args"][0].get("value") == "host-cdp-regression" for event in events)
+            with pytest.raises(ValueError, match="Unknown CDP session_id"):
+                await attached.cdp({"cdp_method": "Page.getLayoutMetrics", "session_id": sid})
+            nested = await owner.cdp({"cdp_method": "Target.attachToTarget",
+                                      "params": {"targetId": owner.pages[browser_id].page.target_id, "flatten": True}})
+            metrics = await owner.cdp({"cdp_method": "Page.getLayoutMetrics", "session_id": nested["result"]["sessionId"]})
+            assert metrics["result"]["cssLayoutViewport"]["clientWidth"] > 0
+            await owner.browser.release_raw()
+            with pytest.raises(ValueError, match="Unknown CDP session_id"):
+                await owner.cdp({"cdp_method": "Page.getLayoutMetrics", "session_id": sid})
+            assert (await owner.cdp({}))["events"] == []
+        finally:
+            await attached.close()
+        assert marker.is_file()
+        assert process.returncode is None and (await owner.state(browser_id))["title"] == "CDP check"
+        await owner.set_content_helper_source("""
+            globalThis.__spaceBrowserPageContent__ = {
+                ready: () => true, fileInputFor: () => ({selector: "#file"}),
+                fileInputElementFor: () => document.querySelector("#file")
+            }
+        """)
+        await owner.upload_file(browser_id, 1, "second.txt")
+        assert staged[-1].exists()
+        await owner.browser.command("Browser.close")
+        async with asyncio.timeout(3):
+            while staged[-1].exists():
+                await asyncio.sleep(0.01)
+    finally:
+        await owner.close()
+        await runner.cleanup()
+    assert process.returncode is not None and not marker.exists()

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_zero_cli.text_utils import coerce_bool
+
 _ENV_DIR = Path.home() / ".agent-zero"
 _ENV_FILE = _ENV_DIR / ".env"
 _SESSION_FILE = _ENV_DIR / "session_cookies.json"
@@ -23,6 +25,10 @@ _HOST_BROWSER_FAMILY_KEY = "AGENT_ZERO_HOST_BROWSER_FAMILY"
 _HOST_BROWSER_PROFILE_PATH_KEY = "AGENT_ZERO_HOST_BROWSER_PROFILE_PATH"
 _HOST_BROWSER_PROFILE_LABEL_KEY = "AGENT_ZERO_HOST_BROWSER_PROFILE_LABEL"
 _HOST_BROWSER_RELAUNCH_PREFERENCE_KEY = "AGENT_ZERO_HOST_BROWSER_RELAUNCH_PREFERENCE"
+_REMOTE_TREE_MAX_DEPTH_KEY = "AGENT_ZERO_REMOTE_TREE_MAX_DEPTH"
+_REMOTE_TREE_MAX_FILES_KEY = "AGENT_ZERO_REMOTE_TREE_MAX_FILES"
+_REMOTE_TREE_MAX_FOLDERS_KEY = "AGENT_ZERO_REMOTE_TREE_MAX_FOLDERS"
+_REMOTE_TREE_MAX_LINES_KEY = "AGENT_ZERO_REMOTE_TREE_MAX_LINES"
 _DEFAULT_COMPUTER_USE_TRUST_MODE = "allow"
 _VALID_COMPUTER_USE_TRUST_MODES = {"persistent", "allow"}
 _VALID_HOST_BROWSER_RELAUNCH_PREFERENCES = {"ask", "manual"}
@@ -44,6 +50,18 @@ class CLIConfig:
     host_browser_profile_path: str = ""
     host_browser_profile_label: str = ""
     host_browser_relaunch_preference: str = "ask"
+    remote_tree_max_depth: int | None = None
+    remote_tree_max_files: int | None = None
+    remote_tree_max_folders: int | None = None
+    remote_tree_max_lines: int | None = None
+
+
+def _coerce_non_negative_int(value: str) -> int | None:
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def _read_dotenv() -> dict[str, str]:
@@ -103,17 +121,6 @@ def delete_env(key: str) -> None:
         lines.append(line)
 
     _ENV_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-
-
-def _parse_bool(value: object, default: bool = False) -> bool:
-    if isinstance(value, bool):
-        return value
-    normalized = str(value or "").strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    return default
 
 
 def _normalize_saved_host(host: str) -> str:
@@ -379,7 +386,7 @@ def load_config() -> CLIConfig:
         or dotenv.get(_DEFAULT_CHAT_KEY, "")
         or dotenv.get("default_chat", "")
     ).strip()
-    remote_exec_enabled = _parse_bool(
+    remote_exec_enabled = coerce_bool(
         os.environ.get(
             _REMOTE_EXEC_ENABLED_KEY,
             os.environ.get(
@@ -392,11 +399,11 @@ def load_config() -> CLIConfig:
         ),
         default=False,
     )
-    remember_host = _parse_bool(
+    remember_host = coerce_bool(
         os.environ.get(_REMEMBER_HOST_KEY, dotenv.get(_REMEMBER_HOST_KEY, "0")),
         default=False,
     )
-    computer_use_enabled = _parse_bool(
+    computer_use_enabled = coerce_bool(
         os.environ.get(_COMPUTER_USE_ENABLED_KEY, dotenv.get(_COMPUTER_USE_ENABLED_KEY, "0")),
         default=False,
     )
@@ -407,7 +414,7 @@ def load_config() -> CLIConfig:
         os.environ.get(_COMPUTER_USE_RESTORE_TOKEN_KEY)
         or dotenv.get(_COMPUTER_USE_RESTORE_TOKEN_KEY, "")
     ).strip()
-    host_browser_enabled = _parse_bool(
+    host_browser_enabled = coerce_bool(
         os.environ.get(_HOST_BROWSER_ENABLED_KEY, dotenv.get(_HOST_BROWSER_ENABLED_KEY, "0")),
         default=False,
     )
@@ -429,6 +436,18 @@ def load_config() -> CLIConfig:
             dotenv.get(_HOST_BROWSER_RELAUNCH_PREFERENCE_KEY, "ask"),
         )
     )
+    remote_tree_max_depth = _coerce_non_negative_int(
+        os.environ.get(_REMOTE_TREE_MAX_DEPTH_KEY, dotenv.get(_REMOTE_TREE_MAX_DEPTH_KEY, "")),
+    )
+    remote_tree_max_files = _coerce_non_negative_int(
+        os.environ.get(_REMOTE_TREE_MAX_FILES_KEY, dotenv.get(_REMOTE_TREE_MAX_FILES_KEY, "")),
+    )
+    remote_tree_max_folders = _coerce_non_negative_int(
+        os.environ.get(_REMOTE_TREE_MAX_FOLDERS_KEY, dotenv.get(_REMOTE_TREE_MAX_FOLDERS_KEY, "")),
+    )
+    remote_tree_max_lines = _coerce_non_negative_int(
+        os.environ.get(_REMOTE_TREE_MAX_LINES_KEY, dotenv.get(_REMOTE_TREE_MAX_LINES_KEY, "")),
+    )
 
     return CLIConfig(
         instance_url=instance_url,
@@ -445,4 +464,8 @@ def load_config() -> CLIConfig:
         host_browser_profile_path=host_browser_profile_path,
         host_browser_profile_label=host_browser_profile_label,
         host_browser_relaunch_preference=host_browser_relaunch_preference,
+        remote_tree_max_depth=remote_tree_max_depth,
+        remote_tree_max_files=remote_tree_max_files,
+        remote_tree_max_folders=remote_tree_max_folders,
+        remote_tree_max_lines=remote_tree_max_lines,
     )

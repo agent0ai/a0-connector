@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
-import importlib.util
 from pathlib import Path
+import platform
+import subprocess
 import sys
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 from agent_zero_cli.config import (
     CLIConfig,
@@ -15,6 +17,7 @@ from agent_zero_cli.config import (
 )
 from agent_zero_cli.host_browser_common import (
     RELAUNCH_CONTEXT_ID,
+    SAFARI_DRIVER_PATH,
     _SUPPORTED_ACTIONS,
     BrowserCandidate,
     BrowserProfile,
@@ -30,15 +33,19 @@ from agent_zero_cli.host_browser_common import (
     normalize_action,
     parse_content_helper_payload,
     parse_dom_helper_payload,
-    playwright_python_install_command,
-    playwright_python_install_commands,
     profile_lock_state_for_profile,
     remote_debugging_endpoint_label,
     remote_debugging_restriction_reason,
-    _run_install_command,
-    _trim_install_output,
 )
+from agent_zero_cli.remote_files import RemoteFileUtility
 from agent_zero_cli.host_browser_session import HostBrowserSession, ProfileLockedError
+
+
+_REMOTE_DEBUGGING_SETUP = {
+    "chrome": ("chrome://inspect/#remote-debugging", {"chrome"}),
+    "opera": ("opera://inspect/#remote-debugging", {"opera"}),
+    "edge": ("edge://inspect/#remote-debugging", {"edge", "edge-dev"}),
+}
 
 
 def normalize_host_browser_profile_mode(value: object, *, default: str = "") -> str:
@@ -52,41 +59,23 @@ def normalize_host_browser_profile_mode(value: object, *, default: str = "") -> 
     return default
 
 
-def _is_python_pip_install_command(command: list[str]) -> bool:
-    return len(command) >= 5 and command[1:4] == ["-m", "pip", "install"]
-
-
-def _pip_module_missing(output: str) -> bool:
-    normalized = str(output or "").lower()
-    return "no module named pip" in normalized or "no module named 'pip'" in normalized
-
-
-def _format_install_attempts(attempts: list[tuple[list[str], int, str]]) -> str:
-    return "; ".join(
-        f"{' '.join(command)} exited {returncode}: {_trim_install_output(output)}"
-        for command, returncode, output in attempts
-    )
-
-
 class HostBrowserManager:
     def __init__(
         self,
         config: CLIConfig,
         *,
         persist_enabled: bool = True,
+        file_workspace: Callable[[], RemoteFileUtility | None] | None = None,
         candidate_provider: Callable[[], list[BrowserCandidate]] | None = None,
-        playwright_available: bool | None = None,
-        playwright_starter: Callable[[], Any] | None = None,
-        playwright_installer: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
     ) -> None:
+        self.file_workspace = file_workspace
         self.config = config
         self.enabled = bool(config.host_browser_enabled)
         self._persist_enabled = persist_enabled
         self._candidate_provider = candidate_provider or detect_browser_candidates
-        self._playwright_available = playwright_available
-        self._playwright_starter = playwright_starter
-        self._playwright_installer = playwright_installer or _run_install_command
         self._sessions: dict[str, HostBrowserSession] = {}
+        self._session_lock = asyncio.Lock()
+        self._evaluate_ops: dict[str, tuple[str, asyncio.Task]] = {}
         self._dom_helper_source: str | None = None
         self._dom_helper_sha256 = ""
         self._content_helper_source: str | None = None
@@ -112,11 +101,11 @@ class HostBrowserManager:
             profile_mode=profile_mode,
             browser_selection=browser_selection,
         )
-        can_repair = not self._has_playwright() and not bool(profile and profile.is_remote_debugging)
         return {
+            "contract_version": 3,
             "supported": bool(status["supported"]),
             "can_prepare": bool(status["can_prepare"]),
-            "can_repair": can_repair,
+            "can_repair": False,
             "enabled": bool(status["enabled"]),
             "status": status["status"],
             "browser_family": profile.family if profile else "",
@@ -132,7 +121,7 @@ class HostBrowserManager:
                 "existing_profile",
                 "dedicated_profile",
                 "user_authorized_remote_debugging",
-                "playwright",
+                *(["safari_webdriver"] if profile and profile.is_safari else []),
                 "artifacts",
                 "background_tabs",
                 "content_helper_rpc",
@@ -205,11 +194,15 @@ class HostBrowserManager:
             return f"Host browser unsupported: {status['support_reason']}"
         if status["status"] == "disabled":
             return "Host browser is disabled. Use /browser host on to advertise it to Agent Zero."
-        profile_text = (
-            f"remote debugging browser at {status['cdp_endpoint']}"
-            if status.get("cdp_endpoint")
-            else f"{status['browser_family']} profile {status['profile_label']} ({status['profile_path']})"
-        )
+        if status["browser_family"] == "safari":
+            profile_text = "Safari automation window"
+        elif status.get("cdp_endpoint"):
+            profile_text = f"remote debugging browser at {status['cdp_endpoint']}"
+        else:
+            profile_text = (
+                f"{status['browser_family']} profile {status['profile_label']} "
+                f"({status['profile_path']})"
+            )
         if status["status"] == "relaunch_required":
             return (
                 f"Host browser needs relaunch consent for {profile_text}. "
@@ -228,54 +221,6 @@ class HostBrowserManager:
         self.config.host_browser_relaunch_preference = normalized
         save_host_browser_relaunch_preference(normalized)
         return normalized
-
-    def has_playwright_dependency(self) -> bool:
-        return self._has_playwright()
-
-    def playwright_install_command(self) -> list[str]:
-        return playwright_python_install_command(sys.executable)
-
-    async def ensure_playwright_dependency(self) -> dict[str, object]:
-        commands = playwright_python_install_commands(sys.executable)
-        command = commands[0]
-        if self._has_playwright():
-            return {"installed": False, "command": command, "output": ""}
-
-        attempts: list[tuple[list[str], int, str]] = []
-        installed = False
-        for candidate in commands:
-            returncode, output = await self._playwright_installer(candidate)
-            attempts.append((candidate, returncode, output))
-            if returncode == 0:
-                command = candidate
-                installed = True
-                break
-            if _pip_module_missing(output) and _is_python_pip_install_command(candidate):
-                ensurepip_command = [sys.executable, "-m", "ensurepip", "--upgrade"]
-                ensurepip_returncode, ensurepip_output = await self._playwright_installer(ensurepip_command)
-                attempts.append((ensurepip_command, ensurepip_returncode, ensurepip_output))
-                if ensurepip_returncode == 0:
-                    returncode, output = await self._playwright_installer(candidate)
-                    attempts.append((candidate, returncode, output))
-                    if returncode == 0:
-                        command = candidate
-                        installed = True
-                        break
-
-        importlib.invalidate_caches()
-        if self._playwright_available is not True:
-            self._playwright_available = None
-        if not installed:
-            raise RuntimeError(
-                "Python Playwright install failed with exit code "
-                f"{attempts[-1][1]}: {_format_install_attempts(attempts)}"
-            )
-        if not self._has_playwright():
-            raise RuntimeError(
-                "Python Playwright install completed, but the package is still not importable "
-                f"from {sys.executable}."
-            )
-        return {"installed": True, "command": command, "output": _trim_install_output(attempts[-1][2])}
 
     def selected_profile(
         self,
@@ -416,7 +361,14 @@ class HostBrowserManager:
 
     def available_profiles(self) -> list[BrowserProfile]:
         candidates = self._candidate_provider()
-        profiles: list[BrowserProfile] = discover_remote_debugging_profiles(candidates)
+        owned_dirs = {
+            session.profile.user_data_dir for session in self._sessions.values()
+            if session.process is not None and session.process.returncode is None
+        }
+        profiles = [
+            profile for profile in discover_remote_debugging_profiles(candidates)
+            if profile.user_data_dir not in owned_dirs
+        ]
         for candidate in candidates:
             profiles.extend(discover_profiles(candidate))
         return profiles
@@ -459,7 +411,7 @@ class HostBrowserManager:
                 continue
             self._persist_selected_profile(profile)
             return profile
-        raise ValueError("No matching Chromium-family profile was found.")
+        raise ValueError("No matching host browser was found.")
 
     async def relaunch(self) -> dict[str, Any]:
         return await self.ensure_available()
@@ -473,36 +425,50 @@ class HostBrowserManager:
         mode = normalize_host_browser_profile_mode(profile_mode)
         selection = normalize_host_browser_selection(browser_selection)
         profile = self._auto_start_profile(profile_mode=mode, browser_selection=selection)
-        if profile is None and not self._has_playwright():
-            await self.ensure_playwright_dependency()
-            profile = self._auto_start_profile(profile_mode=mode, browser_selection=selection)
+        wait_for_remote = mode == "existing" and (
+            (selection and is_remote_debugging_family(selection))
+            or (
+                not selection
+                and profile is not None
+                and bool(remote_debugging_restriction_reason(profile))
+            )
+        )
+        if wait_for_remote:
+            for delay in (0.25, 0.5, 1.0):
+                if profile is not None and profile.is_remote_debugging:
+                    break
+                await asyncio.sleep(delay)
+                profile = self._auto_start_profile(
+                    profile_mode=mode,
+                    browser_selection=selection,
+                )
         if profile is None:
             if selection:
-                raise RuntimeError(f"No Chromium-family browser matched selection {selection!r}.")
-            raise RuntimeError("No Chromium-family browser profile was found.")
-        if not profile.is_remote_debugging and not self._has_playwright():
-            await self.ensure_playwright_dependency()
+                raise RuntimeError(f"No host browser matched selection {selection!r}.")
+            raise RuntimeError("No supported host browser was found.")
         support_reason = self._support_reason(profile)
         if support_reason:
             raise RuntimeError(support_reason)
-        lock = profile_lock_state_for_profile(profile)
-        active_context = self._active_context_for_profile(profile)
-        if active_context:
+        async with self._session_lock:
+            lock = profile_lock_state_for_profile(profile)
+            active_context = await self._live_context_for_profile(profile)
+            if active_context:
+                self.set_enabled(True)
+                return self.status_snapshot(
+                    profile=profile,
+                    profile_mode=mode,
+                    browser_selection=selection,
+                )
+            if lock.locked:
+                raise ProfileLockedError(
+                    "The selected profile is still locked. Close the normal browser window first, "
+                    "then run /browser relaunch again.",
+                    lock_state=lock,
+                )
             self.set_enabled(True)
-            return self.status_snapshot(
-                profile=profile,
-                profile_mode=mode,
-                browser_selection=selection,
-            )
-        if lock.locked:
-            raise ProfileLockedError(
-                "The selected profile is still locked. Close the normal browser window first, "
-                "then run /browser relaunch again.",
-                lock_state=lock,
-            )
-        self.set_enabled(True)
-        session = await self._session(RELAUNCH_CONTEXT_ID, profile=profile)
-        await session.ensure_started()
+            session = await self._session(RELAUNCH_CONTEXT_ID, profile=profile)
+            await session.ensure_started()
+        profile = session.profile
         return self.status_snapshot(
             profile=profile,
             profile_mode=mode,
@@ -510,16 +476,69 @@ class HostBrowserManager:
         )
 
     async def close(self) -> None:
-        sessions = list(self._sessions.values())
-        self._sessions.clear()
-        for session in sessions:
-            with contextlib.suppress(Exception):
-                await session.close()
+        operations = [task for _, task in self._evaluate_ops.values()]
+        for task in operations:
+            task.cancel()
+        await asyncio.gather(*operations, return_exceptions=True)
+        self._evaluate_ops.clear()
+        async with self._session_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            for session in sessions:
+                with contextlib.suppress(Exception):
+                    await session.close()
+
+    async def release_uploads(self) -> None:
+        for session in list(self._sessions.values()):
+            await session._uploads.release()
+
+    async def release_cdp(self, context_id: str | None = None) -> None:
+        async with self._session_lock:
+            for key, session in self._sessions.items():
+                if (context_id is None or key == context_id) and session.browser and not session.profile.is_safari:
+                    await session.browser.release_raw()
 
     async def disconnect(self) -> None:
         await self.close()
 
     async def handle_op(self, payload: dict[str, Any]) -> dict[str, Any]:
+        op_id = str(payload.get("op_id") or "").strip()
+        context_id = str(payload.get("context_id") or "").strip() or "default"
+        if normalize_action(payload.get("action")) == "cancel_evaluate":
+            target = self._evaluate_ops.get(str(payload.get("target_op_id") or ""))
+            if not op_id or target is None or target[0] != context_id:
+                return self._error(op_id, "EVALUATE_CANCEL_UNCONFIRMED", "No matching active evaluate operation")
+            task = target[1]
+            task.cancel()
+            try:
+                response = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                return self._success(op_id, {"cancelled": True})
+            if not response.get("ok"):
+                return self._error(op_id, "EVALUATE_CANCEL_FAILED", response.get("error", "Evaluate recovery failed"))
+            return self._success(op_id, {"completed": True})
+        if not op_id or not self._has_evaluate(payload):
+            return await self._handle_op(payload)
+        if op_id in self._evaluate_ops:
+            return self._error(op_id, "DUPLICATE_OP_ID", "Browser operation is already running")
+        task = asyncio.create_task(self._handle_op(payload))
+        self._evaluate_ops[op_id] = (context_id, task)
+        try:
+            return await task
+        finally:
+            self._evaluate_ops.pop(op_id, None)
+
+    @classmethod
+    def _has_evaluate(cls, payload: dict[str, Any]) -> bool:
+        calls = payload.get("calls")
+        return normalize_action(payload.get("action")) == "evaluate" or any(
+            cls._has_evaluate(call) for call in (calls if isinstance(calls, list) else [])
+            if isinstance(call, dict)
+        )
+
+    async def _handle_op(self, payload: dict[str, Any]) -> dict[str, Any]:
         op_id = str(payload.get("op_id", "") or "").strip()
         action = normalize_action(payload.get("action"))
         context_id = str(payload.get("context_id", "") or "").strip() or "default"
@@ -533,6 +552,9 @@ class HostBrowserManager:
 
         if not op_id:
             return {"op_id": "", "ok": False, "error": "op_id is required", "code": "MISSING_OP_ID"}
+        if action == "release_cdp":
+            await self.release_cdp(context_id)
+            return self._success(op_id, {})
         if action not in _SUPPORTED_ACTIONS:
             return self._error(op_id, "UNKNOWN_ACTION", f"Unknown host browser action: {action!r}")
         if action == "status":
@@ -542,6 +564,8 @@ class HostBrowserManager:
             )
             snapshot["context_id"] = context_id
             return self._success(op_id, snapshot)
+        if action == "open_remote_debugging":
+            return self._open_remote_debugging(op_id, payload.get("browser_family"))
         if not self.enabled:
             return self._error(op_id, "HOST_BROWSER_DISABLED", "Host browser is disabled in the A0 CLI.")
         try:
@@ -585,39 +609,43 @@ class HostBrowserManager:
             return self._error(
                 op_id,
                 "HOST_BROWSER_NO_PROFILE",
-                f"No Chromium-family browser matched selection {browser_selection!r}.",
+                f"No host browser matched selection {browser_selection!r}.",
             )
         support_reason = self._support_reason(profile)
         if support_reason:
             return self._error(op_id, "HOST_BROWSER_UNSUPPORTED", support_reason)
         if profile is None:
-            return self._error(op_id, "HOST_BROWSER_NO_PROFILE", "No Chromium-family browser profile was found.")
-
-        lock = profile_lock_state_for_profile(profile)
-        active_context = self._active_context_for_profile(profile)
-        if lock.locked and context_id not in self._sessions and active_context != RELAUNCH_CONTEXT_ID:
-            if active_context:
-                return self._error(
-                    op_id,
-                    "HOST_BROWSER_CONTEXT_ACTIVE",
-                    (
-                        "Host browser is already controlled by another Agent Zero browser context. "
-                        "Close that browser context before starting a new host-browser context."
-                    ),
-                    result={"active_context": active_context, "profile": profile.as_dict()},
-                )
-            return self._error(
-                op_id,
-                "HOST_BROWSER_RELAUNCH_REQUIRED",
-                (
-                    "The selected Chromium-family profile is already open. "
-                    "Run /browser relaunch after closing that browser to give A0 explicit control."
-                ),
-                result={"lock": lock.as_dict(), "profile": profile.as_dict()},
-            )
+            return self._error(op_id, "HOST_BROWSER_NO_PROFILE", "No supported host browser was found.")
 
         try:
-            session = await self._session(context_id, profile=profile)
+            async with self._session_lock:
+                lock = profile_lock_state_for_profile(profile)
+                active_context = await self._live_context_for_profile(profile)
+                current_session = self._sessions.get(context_id)
+                owns_profile = current_session is not None and current_session.profile == profile
+                if not owns_profile and active_context != RELAUNCH_CONTEXT_ID:
+                    if active_context and not profile.is_remote_debugging:
+                        return self._error(
+                            op_id,
+                            "HOST_BROWSER_CONTEXT_ACTIVE",
+                            (
+                                "Host browser is already controlled by another Agent Zero browser context. "
+                                "Close that browser context before starting a new host-browser context."
+                            ),
+                            result={"active_context": active_context, "profile": profile.as_dict()},
+                        )
+                    if lock.locked:
+                        return self._error(
+                            op_id,
+                            "HOST_BROWSER_RELAUNCH_REQUIRED",
+                            (
+                                "The selected Chromium-family profile is already open. "
+                                "Run /browser relaunch after closing that browser to give A0 explicit control."
+                            ),
+                            result={"lock": lock.as_dict(), "profile": profile.as_dict()},
+                        )
+                session = await self._session(context_id, profile=profile)
+                await session.ensure_started()
             result = await session.dispatch(payload)
         except ProfileLockedError as exc:
             self.last_error = str(exc)
@@ -631,6 +659,52 @@ class HostBrowserManager:
             self.last_error = str(exc)
             return self._error(op_id, "HOST_BROWSER_ERROR", str(exc))
         return self._success(op_id, result)
+
+    def _open_remote_debugging(self, op_id: str, browser_family: object) -> dict[str, Any]:
+        family = str(browser_family or "").strip().lower()
+        setup = _REMOTE_DEBUGGING_SETUP.get(family)
+        if setup is None:
+            return self._error(
+                op_id,
+                "HOST_BROWSER_SETUP_UNSUPPORTED",
+                "Remote-debugging setup can open only Chrome, Opera, or Edge.",
+            )
+        url, candidate_families = setup
+        candidate = next(
+            (
+                item
+                for item in self._candidate_provider()
+                if item.family in candidate_families and item.executable_path
+            ),
+            None,
+        )
+        if candidate is None:
+            return self._error(
+                op_id,
+                "HOST_BROWSER_NOT_FOUND",
+                f"{family.title()} is not installed on the connected A0 CLI host.",
+            )
+        try:
+            command = [candidate.executable_path, url]
+            if platform.system() == "Darwin":
+                command = ["/usr/bin/open", "-a", candidate.label, url]
+            subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self.last_error = str(exc)
+            return self._error(op_id, "HOST_BROWSER_SETUP_ERROR", str(exc))
+        return self._success(
+            op_id,
+            {
+                "browser_family": family,
+                "browser_label": candidate.label,
+                "url": url,
+            },
+        )
 
     async def _session(self, context_id: str, *, profile: BrowserProfile) -> HostBrowserSession:
         session = self._sessions.get(context_id)
@@ -649,7 +723,7 @@ class HostBrowserManager:
             session = HostBrowserSession(
                 context_id=context_id,
                 profile=profile,
-                playwright_starter=self._playwright_starter,
+                file_workspace=self.file_workspace,
             )
             self._sessions[context_id] = session
         if self._dom_helper_source is not None:
@@ -682,6 +756,18 @@ class HostBrowserManager:
         for context_id, session in self._sessions.items():
             if session.profile == profile and session.context is not None:
                 return context_id
+        return ""
+
+    async def _live_context_for_profile(self, profile: BrowserProfile) -> str:
+        context_id = self._active_context_for_profile(profile)
+        if not context_id:
+            return context_id
+        session = self._sessions[context_id]
+        if await session.is_started():
+            return context_id
+        await session.close()
+        if self._sessions.get(context_id) is session:
+            self._sessions.pop(context_id, None)
         return ""
 
     def _active_profile(self) -> BrowserProfile | None:
@@ -843,20 +929,19 @@ class HostBrowserManager:
 
     def _support_reason(self, profile: BrowserProfile | None = None) -> str:
         profile = profile if profile is not None else self.selected_profile()
-        if profile is not None and profile.is_remote_debugging:
-            return self._profile_support_reason(profile)
-        if not self._has_playwright():
-            return (
-                f"Browser support is incomplete in the A0 CLI host environment ({sys.executable}). "
-                "Use the current Browser setup action, or run /browser repair in the A0 CLI. "
-                "The Patchright runtime inside the Agent Zero Docker container is used by the "
-                "container browser backend and cannot control host Chromium-family profiles."
-            )
         return self._profile_support_reason(profile)
 
     def _profile_support_reason(self, profile: BrowserProfile | None) -> str:
         if profile is None:
-            return "No installed Chromium-family browser profile was detected."
+            return "Install a Chromium-family browser, or select an existing remote debugging endpoint."
+        if profile.is_safari:
+            if sys.platform != "darwin":
+                return "Safari host browser control is available only on macOS."
+            if not profile.executable_path or not Path(profile.executable_path).is_file():
+                return "Safari was not found in /Applications."
+            if not SAFARI_DRIVER_PATH.is_file():
+                return "Safari WebDriver was not found at /usr/bin/safaridriver."
+            return ""
         if profile.is_remote_debugging:
             return ""
         if not profile.executable_path or not Path(profile.executable_path).exists():
@@ -865,14 +950,6 @@ class HostBrowserManager:
         if restriction_reason:
             return restriction_reason
         return ""
-
-    def _has_playwright(self) -> bool:
-        if self._playwright_available is not None:
-            return bool(self._playwright_available)
-        try:
-            return importlib.util.find_spec("playwright.async_api") is not None
-        except (ModuleNotFoundError, ValueError):
-            return False
 
     def _success(self, op_id: str, result: Any) -> dict[str, Any]:
         return {"op_id": op_id, "ok": True, "result": result}

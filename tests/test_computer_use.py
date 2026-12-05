@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -98,7 +100,7 @@ def _manager(
             computer_use_trust_mode=trust_mode,
             computer_use_restore_token=restore_token,
         ),
-        backend_selection=backend_selection,
+        backend_selection=backend_selection or _selection(),
     )
     if supported is not None:
         manager.supported = supported
@@ -204,6 +206,142 @@ async def test_status_is_allowed_while_disabled_but_other_actions_are_rejected(
     assert status["result"]["status"] == "disabled"
     assert rejected["ok"] is False
     assert rejected["code"] == "COMPUTER_USE_DISABLED"
+
+
+async def test_launcher_tag_uses_private_backend_actions_without_remote_advertising(
+    _temp_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _manager(
+        enabled=True,
+        backend_selection=_selection(features=("inline-png-capture", "a0-tag")),
+    )
+
+    async def fake_start(op_id: str, session: _HelperSession) -> dict[str, object]:
+        session.active = True
+        session.session_id = "tag-session"
+        return {"op_id": op_id, "ok": True, "result": {"session_id": session.session_id}}
+
+    dispatched: list[dict[str, object]] = []
+
+    async def fake_dispatch(
+        op_id: str,
+        session: _HelperSession,
+        request: dict[str, object],
+    ) -> dict[str, object]:
+        assert session.session_id == "tag-session"
+        dispatched.append(dict(request))
+        return {"op_id": op_id, "ok": True, "result": {"action": request["action"]}}
+
+    monkeypatch.setattr(manager, "_start_session", fake_start)
+    monkeypatch.setattr(manager, "_dispatch_session_action", fake_dispatch)
+
+    assert manager.launcher_tag_supported is True
+    assert "tag_context" not in computer_use_mod._SUPPORTED_ACTIONS
+    assert (await manager.tag_context())["ok"] is True
+    assert (await manager.tag_replace("target-1", "reply"))["ok"] is True
+    assert (await manager.tag_release("target-1"))["ok"] is True
+    assert manager._sessions["launcher-tag"].active is False
+    assert dispatched == [
+        {"action": "tag_context", "context_id": "launcher-tag"},
+        {
+            "action": "tag_replace",
+            "context_id": "launcher-tag",
+            "target_token": "target-1",
+            "replacement": "reply",
+        },
+        {
+            "action": "tag_release",
+            "context_id": "launcher-tag",
+            "target_token": "target-1",
+        },
+    ]
+
+
+async def test_launcher_tag_rejects_unadvertised_backend(_temp_env: Path) -> None:
+    manager = _manager(enabled=True, backend_selection=_selection())
+
+    result = await manager.tag_context()
+
+    assert result["ok"] is False
+    assert result["code"] == "COMPUTER_USE_UNSUPPORTED"
+
+
+async def test_launcher_tag_capture_failure_closes_its_private_session(
+    _temp_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _manager(
+        enabled=True,
+        backend_selection=_selection(features=("inline-png-capture", "a0-tag")),
+    )
+    session = manager._sessions.setdefault("launcher-tag", _HelperSession(context_id="launcher-tag"))
+    session.active = True
+    session.session_id = "tag-session"
+
+    async def failed_action(_action: str, **_payload: object) -> dict[str, object]:
+        return {"ok": False, "code": "A0_TAG_NOT_FOUND", "error": "No tag found."}
+
+    stopped: list[str] = []
+
+    async def stop_session(_op_id: str, current: _HelperSession) -> dict[str, object]:
+        stopped.append(current.context_id)
+        current.active = False
+        current.session_id = ""
+        return {"ok": True, "result": {"status": "stopped"}}
+
+    monkeypatch.setattr(manager, "_tag_action", failed_action)
+    monkeypatch.setattr(manager, "_stop_session", stop_session)
+
+    result = await manager.tag_context()
+
+    assert result["code"] == "A0_TAG_NOT_FOUND"
+    assert stopped == ["launcher-tag"]
+    assert session.active is False
+
+
+async def test_macos_launcher_tag_start_does_not_require_screen_recording_setup(
+    _temp_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _manager(
+        enabled=True,
+        trust_mode="persistent",
+        restore_token="123e4567-e89b-12d3-a456-426614174000",
+        backend_selection=_selection(
+            backend_id="macos",
+            backend_family="macos",
+            features=("inline-png-capture", "a0-tag"),
+        ),
+    )
+    prepare = AsyncMock(side_effect=AssertionError("tag startup must not require Screen Recording"))
+
+    async def helper_request(
+        _session: _HelperSession,
+        request: dict[str, object],
+    ) -> dict[str, object]:
+        assert request["action"] == "start_session"
+        assert request["context_id"] == "launcher-tag"
+        return {
+            "ok": True,
+            "result": {
+                "context_id": "launcher-tag",
+                "session_id": "tag-session",
+                "status": "active",
+                "active": True,
+            },
+        }
+
+    monkeypatch.setattr(manager, "_prepare_macos_permissions", prepare)
+    monkeypatch.setattr(manager, "_helper_request", helper_request)
+
+    session = _HelperSession(context_id="launcher-tag")
+    result = await manager._start_session("tag-start", session)
+
+    assert result["ok"] is True
+    assert session.active is True
+    assert session.session_id == "tag-session"
+    prepare.assert_not_awaited()
 
 
 async def test_allow_without_restore_token_returns_rearm_required(
@@ -960,6 +1098,41 @@ async def test_capture_embeds_legacy_path_result_without_advertising_path(
     assert "container_path" not in result["result"]
 
 
+async def test_capture_rejects_oversized_file_before_reading(
+    _temp_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _manager(enabled=True)
+    capture_path = tmp_path / "oversized.png"
+    capture_path.write_bytes(b"12345")
+    monkeypatch.setattr(computer_use_mod, "_CAPTURE_ARTIFACT_MAX_BYTES", 4)
+    monkeypatch.setattr(Path, "read_bytes", lambda _path: pytest.fail("oversized source was read"))
+    manager._helper_request = AsyncMock(
+        return_value={
+            "ok": True,
+            "result": {
+                "host_path": str(capture_path),
+                "width": 640,
+                "height": 480,
+                "session_id": "sess-1",
+            },
+        }
+    )
+    session = _HelperSession(context_id="ctx-1", session_id="sess-1", active=True)
+    session.process = type("FakeProcess", (), {"returncode": None})()
+    manager._sessions["ctx-1"] = session
+
+    result = await manager.handle_op(
+        {"op_id": "cap-large", "action": "capture", "context_id": "ctx-1", "session_id": "sess-1"}
+    )
+
+    assert result["ok"] is False
+    assert result["code"] == "BAD_REQUEST"
+    assert "too large" in result["error"]
+    assert capture_path.exists()
+
+
 async def test_capture_includes_base64_artifact_from_written_capture_path(
     _temp_env: Path,
 ) -> None:
@@ -1311,10 +1484,12 @@ async def test_helper_request_times_out_when_helper_stops_reading_stdin(
     assert session.process is None
 
 
+@pytest.mark.parametrize("interpreter_strategy", ["system_python", "current_python"])
 async def test_ensure_helper_uses_expanded_stdio_limit_for_large_capture_payloads(
     _temp_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    interpreter_strategy: str,
 ) -> None:
     package_src = tmp_path / "package" / "src"
     helper_dir = package_src / "a0_computer_use_wayland"
@@ -1325,6 +1500,7 @@ async def test_ensure_helper_uses_expanded_stdio_limit_for_large_capture_payload
         enabled=True,
         backend_selection=_selection(helper_target=str(helper_script)),
     )
+    manager._backend_spec = replace(manager._backend_spec, interpreter_strategy=interpreter_strategy)
     session = _HelperSession(context_id="ctx-1")
     calls: list[dict[str, object]] = []
 
@@ -1353,7 +1529,13 @@ async def test_ensure_helper_uses_expanded_stdio_limit_for_large_capture_payload
     assert calls[0]["kwargs"]["limit"] == _HELPER_STDIO_LIMIT
     helper_env = calls[0]["kwargs"]["env"]
     assert isinstance(helper_env, dict)
-    pythonpath = str(helper_env["PYTHONPATH"]).split(computer_use_mod.os.pathsep)
+    command = calls[0]["args"]
+    if interpreter_strategy == "system_python":
+        assert command[1:3] == ("-I", "-c")
+        pythonpath = json.loads(command[4])
+    else:
+        assert command == (sys.executable, str(helper_script), "--stdio")
+        pythonpath = helper_env["PYTHONPATH"].split(computer_use_mod.os.pathsep)
     assert str(Path(computer_use_mod.__file__).resolve().parents[1]) in pythonpath
     assert str(package_src) in pythonpath
 
@@ -1375,12 +1557,107 @@ async def test_helper_stderr_is_forwarded_when_debug_is_enabled(
         },
     )()
 
-    await manager._drain_stderr(process)
+    await manager._drain_stderr(_HelperSession(context_id="ctx-1", process=process))
 
     stderr = capsys.readouterr().err
     assert "helper.stderr" in stderr
     assert "waiting for permissions" in stderr
     assert "4242" in stderr
+
+
+def test_unusable_backend_advertises_no_desktop_features(_temp_env: Path) -> None:
+    manager = _manager(
+        enabled=True,
+        backend_selection=_selection(detected=False),
+        supported=None,
+    )
+    metadata = manager.hello_metadata()
+    assert metadata["supported"] is False
+    assert metadata["enabled"] is False
+    assert metadata["features"] == []
+    assert metadata["capabilities"]["capture"]["screenshot"] is False
+    assert metadata["capabilities"]["windows"]["list"] is False
+
+
+async def test_system_helper_keeps_native_modules_ahead_of_cli_packages(
+    _temp_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    package_root = tmp_path / "site-packages"
+    helper_dir = package_root / "test_helper"
+    helper_dir.mkdir(parents=True)
+    (helper_dir / "__init__.py").write_text("")
+    (package_root / "struct.py").write_text("raise ImportError('wrong Python ABI')\n")
+    (package_root / "helper_dependency.py").write_text("value = 'available'\n")
+    helper_script = helper_dir / "computer_use_helper.py"
+    helper_script.write_text(
+        "import json, struct, sys\n"
+        "import helper_dependency\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'ok': True, 'request_id': request['request_id'], "
+        "'result': {'dependency': helper_dependency.value, 'size': struct.calcsize('I')}}))\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(package_root))
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "invalid-python-home"))
+    monkeypatch.setattr(computer_use_mod, "HELPER_PYTHON", sys.executable)
+    manager = _manager(enabled=True, backend_selection=_selection(helper_target=str(helper_script)))
+    session = _HelperSession(context_id="ctx-abi")
+    try:
+        result = await manager._helper_request(session, {"action": "status"})
+        assert result["ok"] is True
+        assert result["result"] == {"dependency": "available", "size": 4}
+    finally:
+        await manager._close_helper_session(session)
+
+
+async def test_helper_startup_failure_includes_bounded_stderr_without_debug(
+    _temp_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("A0_COMPUTER_USE_DEBUG", raising=False)
+    monkeypatch.setattr(computer_use_mod, "HELPER_PYTHON", sys.executable)
+    helper_script = tmp_path / "broken_helper.py"
+    helper_script.write_text(
+        "import sys\n"
+        "sys.stderr.write('é' * 20000 + '\\n')\n"
+        "raise ImportError('missing desktop dependency')\n"
+    )
+    manager = _manager(enabled=True, backend_selection=_selection(helper_target=str(helper_script)))
+    session = _HelperSession(context_id="ctx-error")
+    try:
+        with pytest.raises(RuntimeError) as error:
+            await manager._helper_request(session, {"action": "status"})
+        message = str(error.value)
+        assert "ImportError: missing desktop dependency" in message
+        assert str(helper_script) in message
+        assert len(message) < 5000
+        assert len(session.stderr_tail) <= 4096
+    finally:
+        await manager._close_helper_session(session)
+
+
+@pytest.mark.parametrize("failure", ["already_exited", "broken_stdin", "closed_stdout", "empty_stderr"])
+async def test_helper_exit_diagnostics_cover_each_io_failure(_temp_env: Path, failure: str) -> None:
+    manager = _manager(enabled=True)
+    process = _FakeHelperProcess([])
+    if failure == "already_exited":
+        process.returncode = 1
+    elif failure == "broken_stdin":
+        process.stdin.drain = AsyncMock(side_effect=BrokenPipeError())
+    session = _HelperSession(context_id="ctx-error", process=process)
+    if failure != "empty_stderr":
+        session.stderr_tail = b"ImportError: native dependency is unavailable\n"
+    manager._ensure_helper = AsyncMock(return_value=session)
+
+    with pytest.raises(RuntimeError) as error:
+        await manager._helper_request(session, {"action": "status"})
+    message = str(error.value)
+    if failure == "empty_stderr":
+        assert "A0_COMPUTER_USE_DEBUG_LOG" in message
+    else:
+        assert "ImportError: native dependency is unavailable" in message
 
 
 async def test_move_click_scroll_key_type_normalize_payloads(

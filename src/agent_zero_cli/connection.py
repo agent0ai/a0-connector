@@ -8,16 +8,29 @@ from typing import TYPE_CHECKING, Any
 from agent_zero_cli.client import (
     A0ConnectorPluginMissingError,
     DEFAULT_HOST,
+    RECOVERY_DELAYS_SECONDS,
+    normalize_host,
 )
 from agent_zero_cli.config import delete_env, save_env, save_remember_host
-from agent_zero_cli.protocol import connector_version_warning, validate_capabilities
+from agent_zero_cli.protocol import (
+    connector_version_warning,
+    context_has_messages,
+    context_identifier,
+    validate_capabilities,
+)
 from agent_zero_cli.widgets import ChatInput
 from agent_zero_cli.widgets.chat_log import ChatLog
 
 if TYPE_CHECKING:
     from agent_zero_cli.app import AgentZeroCLI
 
-_RECOVERY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
+# Module alias kept for tests that patch the bounded retry ramp per connection.
+_RECOVERY_DELAYS_SECONDS = RECOVERY_DELAYS_SECONDS
+# After the initial fast retries, keep retrying at a steady cadence forever.
+# A container restart or long server outage used to exhaust the 5 bounded
+# attempts (~38s) and leave the CLI permanently disconnected until manual
+# intervention, which also stranded remote execution server-side.
+_RECOVERY_STEADY_DELAY_SECONDS = 30.0
 
 
 def _environment_login_credentials() -> tuple[str, str]:
@@ -35,7 +48,7 @@ def _connection_login_credentials(username: str = "", password: str = "") -> tup
 
 
 async def startup(app: AgentZeroCLI) -> None:
-    host = app.config.instance_url.strip() or DEFAULT_HOST
+    host = normalize_host(app.config.instance_url)
     app._set_splash_stage(
         "host",
         message="",
@@ -72,10 +85,6 @@ async def _silently_disconnect_websocket(app: AgentZeroCLI) -> None:
         pass
 
 
-def _chat_identifier(chat: dict[str, Any]) -> str:
-    return str(chat.get("id") or chat.get("context_id") or chat.get("ctxid") or "").strip()
-
-
 async def _resolve_initial_context(app: AgentZeroCLI, host: str) -> tuple[str, bool]:
     default_context_id = app.config.default_context_id.strip()
     if default_context_id:
@@ -96,17 +105,17 @@ async def _resolve_initial_context(app: AgentZeroCLI, host: str) -> tuple[str, b
             contexts = []
 
         selected = next(
-            (context for context in contexts if _chat_identifier(context) == saved_context_id),
+            (context for context in contexts if context_identifier(context) == saved_context_id),
             None,
         )
         if selected is not None:
-            has_messages_hint = bool(selected.get("last_message"))
+            has_messages_hint = context_has_messages(selected)
             if not has_messages_hint and "chat_get" in app.connector_features:
                 try:
                     metadata = await app.client.get_chat(saved_context_id)
                 except Exception:
                     metadata = {}
-                has_messages_hint = bool(metadata.get("last_message") or metadata.get("log_entries"))
+                has_messages_hint = context_has_messages(metadata)
             return saved_context_id, has_messages_hint
 
     return await app.client.create_chat(), False
@@ -120,6 +129,7 @@ async def begin_connection(
     password: str = "",
     remember_host_flag: bool = False,
 ) -> None:
+    await _cancel_websocket_recovery(app)
     username, password = _connection_login_credentials(username, password)
     app._invalidate_image_loads()
     app._stop_remote_tree_publisher()
@@ -405,6 +415,16 @@ def _schedule_websocket_recovery(app: AgentZeroCLI) -> None:
     app._websocket_recovery_task = asyncio.create_task(_recover_websocket(app))
 
 
+async def _cancel_websocket_recovery(app: AgentZeroCLI) -> None:
+    task = getattr(app, "_websocket_recovery_task", None)
+    app._websocket_recovery_task = None
+    if task is None or task.done() or task is asyncio.current_task():
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
 def _mark_reconnecting(app: AgentZeroCLI) -> None:
     app.connected = False
     app._sync_connection_status("connecting", app.config.instance_url or app._splash_host())
@@ -421,16 +441,36 @@ async def _recover_websocket(app: AgentZeroCLI) -> None:
 
     try:
         _mark_reconnecting(app)
+        attempt = 0
         last_error = ""
-        for attempt, delay in enumerate(_RECOVERY_DELAYS_SECONDS, start=1):
+        base_url = app.client.base_url
+        while str(app.current_context or "").strip() == context_id:
+            if app.client.base_url != base_url:
+                # The user connected to a different host meanwhile; that
+                # connection owns the client now, so stop recovering this one.
+                return
+            attempt += 1
+            delay = (
+                _RECOVERY_DELAYS_SECONDS[attempt - 1]
+                if attempt <= len(_RECOVERY_DELAYS_SECONDS)
+                else _RECOVERY_STEADY_DELAY_SECONDS
+            )
+            detail = f"{app.config.instance_url or app._splash_host()} (attempt {attempt})"
+            if last_error:
+                detail = f"{detail} — last error: {last_error}"
             app._set_splash_stage(
-                "connecting",
+                "connecting" if attempt <= len(_RECOVERY_DELAYS_SECONDS) else "error",
                 message="Connection lost; reconnecting...",
-                detail=f"{app.config.instance_url or app._splash_host()} (attempt {attempt})",
+                detail=detail,
                 host=app._splash_host(),
             )
             await asyncio.sleep(delay)
-            if str(app.current_context or "").strip() != context_id:
+            if str(app.current_context or "").strip() != context_id or (
+                app.client.base_url != base_url
+            ):
+                # Re-check both stop conditions after the sleep: a host switch
+                # updates client.base_url before it updates the context, so
+                # the context check alone is not enough here.
                 return
             try:
                 await app.client.connect_websocket()
@@ -449,8 +489,6 @@ async def _recover_websocket(app: AgentZeroCLI) -> None:
                 raise
             except Exception as exc:
                 last_error = str(exc).strip() or exc.__class__.__name__
-                if attempt == len(_RECOVERY_DELAYS_SECONDS):
-                    break
                 continue
 
             app.connected = True
@@ -469,17 +507,15 @@ async def _recover_websocket(app: AgentZeroCLI) -> None:
             )
             return
 
-        app._websocket_recovery_task = None
-        set_connected(app, False)
-        if last_error:
-            app._set_splash_stage(
-                "error",
-                message="Connection lost",
-                detail=last_error,
-                host=app._splash_host(),
-            )
+        # The context changed (or was cleared) while reconnecting; whoever
+        # changed it owns the connection state now, so exit quietly.
+        return
     finally:
-        app._websocket_recovery_task = None
+        # Only clear the registration if this task still owns it: a newer
+        # recovery task may have registered itself before our cancellation
+        # was delivered.
+        if app._websocket_recovery_task is asyncio.current_task():
+            app._websocket_recovery_task = None
 
 
 def _reset_disconnected_state(app: AgentZeroCLI) -> None:
@@ -605,10 +641,14 @@ async def disconnect_and_exit(app: AgentZeroCLI) -> None:
     app._stop_remote_tree_publisher()
     app._stop_token_refresh()
     app._stop_state_sync()
+    await _cancel_websocket_recovery(app)
     await app._python_tty.close()
     app._computer_use.reset_enabled_for_shutdown()
     await app._computer_use.disconnect()
     await app._host_browser.disconnect()
+    # Prevent the disconnect event from scheduling websocket recovery while
+    # the app is shutting down (same guard disconnect_to_login uses).
+    app.client.on_disconnect = None
     try:
         await app.client.disconnect()
     except Exception:

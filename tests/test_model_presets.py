@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Static
+from textual.widgets import Checkbox, Input, Select, Static
 
 from agent_zero_cli.model_config import apply_model_switcher_state
 from agent_zero_cli.screens.model_presets import (
@@ -11,10 +11,189 @@ from agent_zero_cli.screens.model_presets import (
     _coerce_model_preset,
     _render_preset_details,
 )
+from agent_zero_cli.screens.model_runtime import ModelRuntimeResult, ModelRuntimeScreen
 from agent_zero_cli.widgets.model_switcher_bar import ModelSwitcherBar, _preset_options
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["main-without-vision", "separate-vision"])
+async def test_vision_fields_follow_main_first_routing_and_preserve_hidden_values(separate: bool) -> None:
+    app = App()
+    results = []
+    screen = ModelRuntimeScreen(
+        main_model={"provider": "openai", "name": "main"},
+        utility_model={"provider": "openai", "name": "utility"},
+    )
+    async with app.run_test(size=(100, 65)) as pilot:
+        await app.push_screen(screen, results.append)
+        await pilot.pause()
+        supports = screen.query_one("#model-runtime-supports-vision", Checkbox)
+        override = screen.query_one("#model-runtime-separate-vision", Checkbox)
+        fields = screen.query_one("#model-runtime-vision-section")
+        assert supports.value and override.display and not override.value
+        assert not fields.display
+
+        if separate:
+            override.value = True
+        else:
+            supports.value = False
+        await pilot.pause()
+        assert fields.display
+        assert override.display == separate
+        screen.query_one("#model-runtime-vision-provider", Select).value = "openai"
+        screen.query_one("#model-runtime-vision-name", Input).value = "sidecar"
+
+        supports.value = True
+        override.value = False
+        await pilot.pause()
+        assert not fields.display
+        assert screen.query_one("#model-runtime-vision-name", Input).value == "sidecar"
+        supports.value = separate
+        override.value = separate
+        await pilot.pause()
+        screen.action_apply()
+        await pilot.pause()
+
+    assert results[0].main_vision == (None if separate else False)
+    assert results[0].vision_model == {
+        "provider": "openai", "name": "sidecar", "vision": True, "override_main": separate,
+    }
+    assert not results[0].main_changed and not results[0].utility_changed
+
+
+async def test_vision_editor_reopens_saved_settings_validates_and_clears_sidecar() -> None:
+    app = App()
+    results = []
+    screen = ModelRuntimeScreen(
+        main_model={"provider": "openai", "name": "main"},
+        supports_vision=False,
+        vision_model={"provider": "custom", "name": "sidecar", "override_main": False},
+    )
+    async with app.run_test(size=(100, 65)) as pilot:
+        await app.push_screen(screen, results.append)
+        await pilot.pause()
+        assert screen.query_one("#model-runtime-vision-section").display
+        assert not screen.query_one("#model-runtime-separate-vision").display
+        screen.query_one("#model-runtime-vision-name", Input).value = ""
+        screen.action_apply()
+        await pilot.pause()
+        assert not results
+        screen.query_one("#model-runtime-vision-provider", Select).value = Select.NULL
+        screen.action_apply()
+        await pilot.pause()
+    assert results[0].vision_model == {}
+
+
+@pytest.mark.parametrize(("native", "override", "expected"), [
+    (True, False, "Main model (native vision)"),
+    (False, False, "openai/sidecar"),
+    (True, True, "openai/sidecar"),
+])
+def test_preset_details_show_vision_routing(native: bool, override: bool, expected: str) -> None:
+    preset = _coerce_model_preset({
+        "name": "Power", "chat": {"provider": "openai", "name": "main", "vision": native},
+        "vision": {"provider": "openai", "name": "sidecar", "override_main": override},
+    })
+    assert f"Vision: {expected}" in _render_preset_details(preset).plain
+
+
+async def test_model_editor_provider_enter_selects_before_saving() -> None:
+    app = App()
+    results = []
+    screen = ModelRuntimeScreen(
+        preset_name="Power",
+        main_model={"provider": "openai", "name": "old", "api_base": "https://example.test/v1"},
+        utility_model={"provider": "openai", "name": "utility", "api_key": "existing-key"},
+        provider_options=[("OpenAI", "openai"), ("Anthropic", "anthropic")],
+    )
+    async with app.run_test(size=(100, 65)) as pilot:
+        await app.push_screen(screen, results.append)
+        await pilot.pause()
+        await pilot.press("space", "down", "enter")
+        await pilot.pause()
+        assert not results
+        assert screen.query_one("#model-runtime-main-provider", Select).value == "anthropic"
+        screen.query_one("#model-runtime-main-name", Input).value = "new"
+        screen.query_one("#model-runtime-main-base-url", Input).value = ""
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+    assert results == [ModelRuntimeResult(
+        main_model={"provider": "anthropic", "name": "new"},
+        utility_model={"provider": "openai", "name": "utility"},
+        main_changed=True,
+        utility_changed=False,
+    )]
+
+
+@pytest.mark.parametrize("slot", ["main", "utility"])
+async def test_model_context_window_validates_and_saves_integer_tokens(slot: str) -> None:
+    app = App()
+    results = []
+    screen = ModelRuntimeScreen(
+        main_model={"provider": "openai", "name": "main", "ctx_length": "128000"},
+        utility_model={"provider": "openai", "name": "utility", "ctx_length": 64000},
+    )
+    async with app.run_test(size=(100, 65)) as pilot:
+        await app.push_screen(screen, results.append)
+        await pilot.pause()
+        assert screen.query_one("#model-runtime-main-context-window", Input).value == "128000"
+        assert screen.query_one("#model-runtime-utility-context-window", Input).value == "64000"
+        assert not screen.query("#model-runtime-vision-context-window")
+        field = screen.query_one(f"#model-runtime-{slot}-context-window", Input)
+        for invalid in ("0", "-1", "1.5", "128k"):
+            field.value = invalid
+            screen.action_apply()
+            await pilot.pause()
+            assert not results
+            assert screen.focused is field
+            assert "positive whole number" in str(screen.query_one("#model-runtime-status", Static).render())
+
+        field.value = "200000"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+    result = results[0]
+    edited = result.main_model if slot == "main" else result.utility_model
+    assert edited["ctx_length"] == 200000
+    assert isinstance(edited["ctx_length"], int)
+    assert result.main_changed == (slot == "main")
+    assert result.utility_changed == (slot == "utility")
+    assert result.main_vision is None and result.vision_model is None
+
+
+@pytest.mark.parametrize("ctx_length", [None, 128000])
+async def test_blank_context_windows_keep_current_limits_without_false_changes(ctx_length: int | None) -> None:
+    app = App()
+    results = []
+    main_model = {"provider": "openai", "name": "main"}
+    if ctx_length is not None:
+        main_model["ctx_length"] = ctx_length
+    screen = ModelRuntimeScreen(
+        main_model=main_model,
+        utility_model={"provider": "openai", "name": "utility", "ctx_length": 64000},
+        vision_model={"provider": "openai", "name": "sidecar", "ctx_length": 32000, "timeout": 90},
+    )
+    async with app.run_test(size=(100, 65)) as pilot:
+        await app.push_screen(screen, results.append)
+        await pilot.pause()
+        for slot in ("main", "utility"):
+            screen.query_one(f"#model-runtime-{slot}-context-window", Input).value = ""
+        screen.action_apply()
+        await pilot.pause()
+        assert not results
+        assert "No model changes" in str(screen.query_one("#model-runtime-status", Static).render())
+
+        screen.query_one("#model-runtime-main-name", Input).value = "new"
+        screen.action_apply()
+        await pilot.pause()
+
+    assert results[0].main_model == {**main_model, "name": "new"}
+    assert results[0].utility_model["ctx_length"] == 64000
+    assert not results[0].utility_changed
+    assert results[0].vision_model is None
 
 
 class ModelPresetsHarness(App[None]):

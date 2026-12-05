@@ -6,16 +6,27 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Protocol
 
-from agent_zero_cli.client import A0Client, A0ConnectorPluginMissingError, DEFAULT_HOST
+from agent_zero_cli.client import (
+    A0Client,
+    A0ConnectorPluginMissingError,
+    normalize_host,
+    RECOVERY_DELAYS_SECONDS,
+)
 from agent_zero_cli.config import CLIConfig, save_last_context
 from agent_zero_cli.computer_use import ComputerUseManager
 from agent_zero_cli.host_browser_manager import HostBrowserManager
-from agent_zero_cli.protocol import connector_version_warning, validate_capabilities
+from agent_zero_cli.protocol import (
+    connector_version_warning,
+    context_has_messages,
+    context_identifier,
+    validate_capabilities,
+)
 from agent_zero_cli.remote_exec import RemoteExecManager
 from agent_zero_cli.remote_files import RemoteFileUtility
 
 _REMOTE_TREE_KEEPALIVE_SECONDS = 60.0
-_RECOVERY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
+# Module alias kept for tests that patch the bounded retry ramp per session.
+_RECOVERY_DELAYS_SECONDS = RECOVERY_DELAYS_SECONDS
 
 
 class SessionObserver(Protocol):
@@ -66,16 +77,17 @@ class SessionError(RuntimeError):
 ClientFactory = Callable[[str], A0Client]
 
 
-def normalize_host(host: str) -> str:
-    return str(host or "").strip() or DEFAULT_HOST
-
-
-def _chat_identifier(chat: dict[str, Any]) -> str:
-    return str(chat.get("id") or chat.get("context_id") or chat.get("ctxid") or "").strip()
-
-
-def _chat_has_messages(chat: dict[str, Any]) -> bool:
-    return bool(chat.get("last_message") or chat.get("log_entries"))
+def queue_selector_to_item_id(queue: list[dict[str, Any]], selector: str) -> str:
+    """Resolve a `/queue remove` selector to a queued item id."""
+    value = selector.strip()
+    if not value:
+        return ""
+    if value.isdigit():
+        index = int(value) - 1
+        if 0 <= index < len(queue):
+            return str(queue[index].get("id", "") or "")
+        return ""
+    return value
 
 
 def _unsupported_result(data: dict[str, Any], *, tool: str, code: str) -> dict[str, Any]:
@@ -136,7 +148,13 @@ class ConnectorSession:
         self.remote_files = RemoteFileUtility(
             scan_root=str(self.workspace),
             allow_writes=self.remote_file_write_enabled,
+            max_depth=self.config.remote_tree_max_depth,
+            max_files=self.config.remote_tree_max_files,
+            max_folders=self.config.remote_tree_max_folders,
+            max_lines=self.config.remote_tree_max_lines,
         )
+        if self.host_browser is not None:
+            self.host_browser.file_workspace = lambda: self.remote_files if self._scope_available("files") else None
         self.remote_exec = RemoteExecManager(
             cwd=self.remote_files.scan_root,
             enabled=self.remote_exec_enabled,
@@ -169,6 +187,7 @@ class ConnectorSession:
         context_id: str = "",
         chat_last: bool = False,
         new_chat: bool = False,
+        new_chat_agent_profile: str = "",
         restore_session: bool = True,
     ) -> str:
         await self._reset_runtime()
@@ -257,6 +276,7 @@ class ConnectorSession:
                 requested_context_id=context_id,
                 chat_last=chat_last,
                 new_chat=new_chat,
+                new_chat_agent_profile=new_chat_agent_profile,
             )
             self.context_id = resolved_context_id
             self.context_has_messages = has_messages_hint
@@ -473,6 +493,7 @@ class ConnectorSession:
         ):
             return
 
+        self.remote_files.set_tree_limits(getattr(client, "remote_tree_config", None))
         snapshot = self.remote_files.build_tree_snapshot()
         now = monotonic()
         if (
@@ -484,6 +505,9 @@ class ConnectorSession:
 
         try:
             await client.send_remote_tree_update(snapshot.as_payload())
+            if self.remote_files.set_tree_limits(getattr(client, "remote_tree_config", None)):
+                snapshot = self.remote_files.build_tree_snapshot()
+                await client.send_remote_tree_update(snapshot.as_payload())
         except Exception:
             return
 
@@ -596,10 +620,13 @@ class ConnectorSession:
         requested_context_id: str,
         chat_last: bool,
         new_chat: bool,
+        new_chat_agent_profile: str = "",
     ) -> tuple[str, bool]:
         client = self._require_client()
         if new_chat:
-            return await client.create_chat(), False
+            return await client.create_chat(
+                agent_profile=str(new_chat_agent_profile or "").strip() or None,
+            ), False
 
         default_context_id = str(requested_context_id or "").strip()
         if not default_context_id and not chat_last:
@@ -614,11 +641,11 @@ class ConnectorSession:
             except Exception:
                 contexts = []
             selected = next(
-                (context for context in contexts if _chat_identifier(context) == saved_context_id),
+                (context for context in contexts if context_identifier(context) == saved_context_id),
                 None,
             )
             if selected is not None:
-                has_messages_hint = _chat_has_messages(selected)
+                has_messages_hint = context_has_messages(selected)
                 if not has_messages_hint:
                     has_messages_hint = await self._context_has_messages(saved_context_id)
                 return saved_context_id, has_messages_hint
@@ -632,10 +659,9 @@ class ConnectorSession:
             metadata = await self._require_client().get_chat(context_id)
         except Exception:
             return False
-        return _chat_has_messages(metadata)
+        return context_has_messages(metadata)
 
     def _wire_client_callbacks(self, client: A0Client) -> None:
-        client.on_connect = self._handle_connect
         client.on_disconnect = self._handle_disconnect
         client.on_context_snapshot = self._handle_context_snapshot
         client.on_context_event = self._handle_context_event
@@ -650,10 +676,6 @@ class ConnectorSession:
         client.on_browser_op_result_sent = self._handle_tool_result_sent
         client.on_gateway_control = self._handle_gateway_control
         client.on_gateway_control_result_sent = self._handle_gateway_control_result_sent
-
-    def _handle_connect(self) -> None:
-        self.connected = True
-        self._notify_gateway_state_change()
 
     def _handle_disconnect(self) -> None:
         self.connected = False
@@ -729,7 +751,10 @@ class ConnectorSession:
                 "error": "Launcher host file access is paused.",
                 "code": "HOST_FILES_DISABLED",
             }
-        return self.remote_files.handle_file_op(data)
+        def check_access():
+            if not self._scope_available("files"):
+                raise PermissionError("Launcher host file access is paused.")
+        return await self.remote_files.handle_file_op_async(data, self.client, check_access)
 
     async def _handle_exec_op(self, data: dict[str, Any]) -> dict[str, Any]:
         if not self._scope_available("code_execution"):
@@ -864,6 +889,8 @@ class ConnectorSession:
             not self.master_enabled or not scopes["browser"]
         ):
             await self.host_browser.close()
+        elif self.host_browser is not None and not scopes["files"]:
+            await self.host_browser.release_uploads()
         if self.computer_use is not None and (
             not self.master_enabled or not scopes["computer_use"]
         ):
@@ -970,6 +997,8 @@ class ConnectorSession:
     def _remote_file_metadata(self) -> dict[str, Any]:
         enabled = self._scope_available("files")
         return {
+            "file_browser": 1,
+            "root_path": self.remote_files.scan_root,
             "enabled": enabled,
             "write_enabled": enabled and self.remote_file_write_enabled,
             "mode": "read_write" if enabled and self.remote_file_write_enabled else "read_only",
@@ -1047,6 +1076,8 @@ class ConnectorSession:
                     continue
 
                 self.connected = True
+                if self.gateway_enabled:
+                    await self.refresh_remote_tool_metadata()
                 self.agent_active = False
                 self._context_run_complete = True
                 self._start_remote_tree_publisher()

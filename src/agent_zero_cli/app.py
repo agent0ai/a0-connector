@@ -21,6 +21,7 @@ from agent_zero_cli import (
     browser_commands,
     chat_commands,
     compaction,
+    composer_controls,
     connection,
     event_handlers,
     goal_commands,
@@ -66,6 +67,7 @@ from agent_zero_cli.widgets.command_palette import (
 from agent_zero_cli.widgets import (
     ChatInput,
     ComputerUseBanner,
+    ComposerControls,
     ConnectionStatus,
     ContextTab,
     ContextTabs,
@@ -233,6 +235,10 @@ class AgentZeroCLI(App):
         self._remote_files = RemoteFileUtility(
             scan_root=os.getcwd(),
             allow_writes=self._remote_file_write_enabled,
+            max_depth=self.config.remote_tree_max_depth,
+            max_files=self.config.remote_tree_max_files,
+            max_folders=self.config.remote_tree_max_folders,
+            max_lines=self.config.remote_tree_max_lines,
         )
         self._python_tty = PythonTTYManager(
             cwd=self._remote_files.scan_root,
@@ -243,7 +249,7 @@ class AgentZeroCLI(App):
         self._computer_use.set_status_callback(
             lambda label, detail: self._run_on_ui(self._apply_computer_use_status, label, detail)
         )
-        self._host_browser = HostBrowserManager(self.config)
+        self._host_browser = HostBrowserManager(self.config, file_workspace=lambda: self._remote_files)
         self._local_workspace = self._remote_files.scan_root
         self._remote_workspace = ""
         self._token_refresh_task: asyncio.Task[None] | None = None
@@ -268,6 +274,10 @@ class AgentZeroCLI(App):
         self._last_remote_tree_hash = ""
         self._last_remote_tree_published_at = 0.0
         self._model_switch_allowed = False
+        self.composer_controls: dict[str, dict[str, Any]] = {}
+        self._composer_controls_scope: tuple[str, str] | None = None
+        self._composer_controls_generation = 0
+        self._composer_controls_saving = False
         self._settings_snapshot_signature = ""
         self._model_switcher_signature = ""
         self._model_switcher_signature_pending = ""
@@ -510,14 +520,14 @@ class AgentZeroCLI(App):
             CommandSpec(
                 "/presets",
                 (),
-                "Open preset picker with Main, Utility, and Embedding model details.",
+                "Open preset picker with Main, Vision, Utility, and Embedding model details.",
                 lambda app: availability.model_presets_availability(app),
                 lambda app: app._cmd_model_presets(),
             ),
             CommandSpec(
                 "/models",
                 (),
-                "Open Main/Utility model runtime editor.",
+                "Edit Main, Vision sidecar, and Utility models in the active preset.",
                 lambda app: availability.model_runtime_availability(app),
                 lambda app: app._cmd_models(),
             ),
@@ -1445,6 +1455,9 @@ class AgentZeroCLI(App):
     async def _refresh_model_switcher(self, *, silent: bool = True) -> None:
         await refresh_model_switcher(self, silent=silent)
 
+    async def _refresh_composer_controls(self, *, silent: bool = True) -> None:
+        await composer_controls.refresh_controls(self, silent=silent)
+
     def _command_display(self, spec: CommandSpec) -> str:
         if not spec.aliases:
             return spec.canonical_name
@@ -1797,8 +1810,8 @@ class AgentZeroCLI(App):
             name="settings-updated",
         )
 
-    def _handle_file_op(self, data: dict[str, Any]) -> dict[str, Any]:
-        return event_handlers.handle_file_op(self, data)
+    async def _handle_file_op(self, data: dict[str, Any]) -> dict[str, Any]:
+        return await self._remote_files.handle_file_op_async(data, self.client)
 
     async def _handle_exec_op(self, data: dict[str, Any]) -> dict[str, Any]:
         return await event_handlers.handle_exec_op(self, data)
@@ -1817,6 +1830,8 @@ class AgentZeroCLI(App):
 
     def _remote_file_metadata(self) -> dict[str, Any]:
         return {
+            "file_browser": 1,
+            "root_path": self._remote_files.scan_root,
             "enabled": True,
             "write_enabled": self._remote_file_write_enabled,
             "mode": "read_write" if self._remote_file_write_enabled else "read_only",
@@ -2439,6 +2454,14 @@ class AgentZeroCLI(App):
     async def on_model_switcher_bar_preset_changed(self, event: ModelSwitcherBar.PresetChanged) -> None:
         await self._set_model_preset(event.value or None, bar=event.bar)
 
+    def on_composer_controls_requested(self, event: ComposerControls.Requested) -> None:
+        event.stop()
+        if not self._composer_controls_saving:
+            self.run_worker(
+                composer_controls.choose_control(self, event.control_id, event.anchor_id),
+                exclusive=True, group="composer-control-picker", name="composer-control-picker",
+            )
+
     def on_goal_bar_update_requested(self, event: GoalBar.UpdateRequested) -> None:
         event.stop()
         objective = str((self.goal or {}).get("objective") or "").strip()
@@ -2509,8 +2532,9 @@ class AgentZeroCLI(App):
             return
         self._set_splash_state(remember_host=event.remember_host)
 
-    def on_splash_view_action_requested(self, event: SplashView.ActionRequested) -> None:
+    async def on_splash_view_action_requested(self, event: SplashView.ActionRequested) -> None:
         if event.action == "back":
+            await connection._cancel_websocket_recovery(self)
             self._set_splash_stage(
                 "host",
                 message="",
@@ -2773,7 +2797,9 @@ class AgentZeroCLI(App):
             )
 
     async def action_list_chats(self) -> None:
-        self.run_worker(self._cmd_chats(), exclusive=True, name="cmd-chats")
+        if self.screen.is_modal or any(worker.name == "cmd-chats" for worker in self.workers):
+            return
+        self.run_worker(self._cmd_chats(), exclusive=True, group="chat-list", name="cmd-chats")
 
     async def action_nudge_agent(self) -> None:
         await self._cmd_nudge()

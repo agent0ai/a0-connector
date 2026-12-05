@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +32,12 @@ from agent_zero_cli.config import CLIConfig
 from agent_zero_cli.instance_discovery import DiscoveredInstance, DiscoveryResult
 from agent_zero_cli.media_refs import ImageReference
 from agent_zero_cli.image_store import ImageAsset
-from agent_zero_cli.rendering import extract_detail, format_duration, render_connector_event
+from agent_zero_cli.rendering import (
+    completion_notification_sequence,
+    extract_detail,
+    format_duration,
+    render_connector_event,
+)
 from agent_zero_cli.remote_files import RemoteTreeSnapshot
 from agent_zero_cli.screens.installed_plugins import InstalledPluginsScreen
 from agent_zero_cli.screens.model_runtime import ModelRuntimeResult
@@ -144,8 +150,10 @@ class FakeChatLog:
         self._active_seq = None
         self._active_meta = {}
 
-    def clear(self) -> None:
+    def clear(self, *, preserve_intro: bool = False) -> None:
         self.cleared = True
+        if not preserve_intro:
+            self.intro_visible = False
         self.status_entries.clear()
         self.image_entries.clear()
         self._active_seq = None
@@ -236,6 +244,7 @@ class FakeSplash:
 
 class FakeConnectionStatus:
     def __init__(self) -> None:
+        self.display = True
         self.status = "disconnected"
         self.url = ""
         self.project_enabled = False
@@ -322,6 +331,10 @@ class FakeModelSwitcher:
         self.cleared = False
         self.classes: set[str] = set()
         self.state_calls: list[dict[str, object]] = []
+        self.composer_controls = []
+
+    def set_composer_controls(self, controls) -> None:
+        self.composer_controls = controls
 
     def clear(self) -> None:
         self.cleared = True
@@ -504,27 +517,23 @@ class FakeHostBrowserManager:
     def __init__(self) -> None:
         self.enabled = False
         self.disconnect_calls = 0
+        self.cdp_releases = 0
         self.handled_ops: list[dict[str, object]] = []
-        self.playwright_available = True
-        self.install_calls = 0
         self.remote_debugging = False
         self.profile_selections: list[tuple[str, str]] = []
 
     def metadata(self) -> dict[str, object]:
-        supported = self.playwright_available or self.remote_debugging
         return {
-            "supported": supported,
+            "supported": True,
             "enabled": self.enabled,
-            "status": "ready" if self.enabled and supported else "disabled",
+            "status": "ready" if self.enabled else "disabled",
             "browser_family": "chrome-cdp" if self.remote_debugging else "chrome",
             "profile_label": "localhost:9222" if self.remote_debugging else "Default",
             "features": ["open", "content"],
-            "support_reason": "" if supported else "missing playwright",
+            "support_reason": "",
         }
 
     def status_text(self) -> str:
-        if not self.playwright_available and not self.remote_debugging:
-            return "Host browser unsupported: missing playwright"
         if self.remote_debugging:
             state = "ready" if self.enabled else "disabled"
             return f"Host browser {state}: remote debugging browser at ws://localhost:9222/devtools/browser/test."
@@ -566,19 +575,11 @@ class FakeHostBrowserManager:
             },
         ]
 
-    def has_playwright_dependency(self) -> bool:
-        return self.playwright_available
-
-    def playwright_install_command(self) -> list[str]:
-        return ["uv", "pip", "install", "--python", "/tmp/python", "playwright"]
-
-    async def ensure_playwright_dependency(self) -> dict[str, object]:
-        self.install_calls += 1
-        self.playwright_available = True
-        return {"installed": True, "command": self.playwright_install_command(), "output": ""}
-
     async def disconnect(self) -> None:
         self.disconnect_calls += 1
+
+    async def release_cdp(self) -> None:
+        self.cdp_releases += 1
 
     async def handle_op(self, data: dict[str, object]) -> dict[str, object]:
         self.handled_ops.append(dict(data))
@@ -663,6 +664,7 @@ class ContextTabsRenderApp(App[None]):
 @pytest.fixture
 def dummy_app(monkeypatch: pytest.MonkeyPatch) -> DummyAgentZeroCLI:
     app = DummyAgentZeroCLI()
+    monkeypatch.setattr(app.client, "composer_controls_action", AsyncMock(return_value={}))
     app._computer_use = FakeComputerUseManager()
     app._host_browser = FakeHostBrowserManager()
     widgets = {
@@ -702,6 +704,23 @@ def test_default_client_host_uses_splash_default() -> None:
     assert app.client.base_url == DEFAULT_HOST
 
 
+@pytest.mark.parametrize("limits", [(7, 31, 42, 900), (0, 0, 0, 0)])
+def test_remote_tree_config_sets_startup_limits(limits: tuple[int, int, int, int]) -> None:
+    app = AgentZeroCLI(config=CLIConfig(
+        remote_tree_max_depth=limits[0],
+        remote_tree_max_files=limits[1],
+        remote_tree_max_folders=limits[2],
+        remote_tree_max_lines=limits[3],
+    ))
+
+    assert (
+        app._remote_files.max_depth,
+        app._remote_files.max_files,
+        app._remote_files.max_folders,
+        app._remote_files.max_lines,
+    ) == limits
+
+
 def test_remote_exec_config_sets_startup_default() -> None:
     app = AgentZeroCLI(config=CLIConfig(remote_exec_enabled=True))
 
@@ -720,9 +739,16 @@ async def test_full_cli_quit_resets_computer_use_enablement(dummy_app: DummyAgen
     class FakeClient:
         def __init__(self) -> None:
             self.disconnect_calls = 0
+            self.disconnect_callbacks = 0
+            self.on_disconnect = self._on_disconnect
+
+        def _on_disconnect(self) -> None:
+            self.disconnect_callbacks += 1
 
         async def disconnect(self) -> None:
             self.disconnect_calls += 1
+            if self.on_disconnect is not None:
+                self.on_disconnect()
 
     fake_tty = FakePythonTty()
     fake_client = FakeClient()
@@ -734,6 +760,17 @@ async def test_full_cli_quit_resets_computer_use_enablement(dummy_app: DummyAgen
     dummy_app.image_store = store  # type: ignore[assignment]
     dummy_app.exit = lambda: exit_calls.append(True)  # type: ignore[method-assign]
     dummy_app._computer_use.set_enabled(True)
+    recovery_cancelled: list[bool] = []
+
+    async def stale_recovery() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            recovery_cancelled.append(True)
+
+    recovery_task = asyncio.create_task(stale_recovery())
+    dummy_app._websocket_recovery_task = recovery_task
+    await asyncio.sleep(0)
 
     await dummy_app._disconnect_and_exit()
 
@@ -742,6 +779,10 @@ async def test_full_cli_quit_resets_computer_use_enablement(dummy_app: DummyAgen
     assert dummy_app._computer_use.disconnect_calls == 1
     assert fake_tty.close_calls == 1
     assert fake_client.disconnect_calls == 1
+    assert fake_client.disconnect_callbacks == 0
+    assert recovery_task.cancelled()
+    assert recovery_cancelled == [True]
+    assert dummy_app._websocket_recovery_task is None
     assert store.clear_calls == 1
     assert dummy_app._image_load_epoch == epoch_before_exit + 1
     assert exit_calls == [True]
@@ -1325,6 +1366,38 @@ def test_start_instance_discovery_can_be_disabled_for_manual_url_testing(
     assert splash.state.manual_entry_expanded is True
 
 
+async def test_splash_back_cancels_recovery_before_returning_to_hosts(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recovery_started = asyncio.Event()
+
+    async def stale_recovery() -> None:
+        recovery_started.set()
+        await asyncio.Event().wait()
+
+    recovery_task = asyncio.create_task(stale_recovery())
+    dummy_app._websocket_recovery_task = recovery_task
+    await recovery_started.wait()
+    discovery_calls: list[bool] = []
+    focus_calls: list[bool] = []
+    monkeypatch.setattr(
+        dummy_app,
+        "_start_instance_discovery",
+        lambda *, auto_connect_single=False: discovery_calls.append(auto_connect_single),
+    )
+    monkeypatch.setattr(dummy_app, "_focus_splash_primary", lambda: focus_calls.append(True))
+
+    await dummy_app.on_splash_view_action_requested(SimpleNamespace(action="back"))
+
+    splash = dummy_app._test_widgets["#splash-view"]  # type: ignore[index]
+    assert recovery_task.cancelled()
+    assert dummy_app._websocket_recovery_task is None
+    assert splash.state.stage == "host"
+    assert discovery_calls == [False]
+    assert focus_calls == [True]
+
+
 async def test_startup_direct_connect_skips_instance_discovery(
     dummy_app: DummyAgentZeroCLI,
     monkeypatch: pytest.MonkeyPatch,
@@ -1389,6 +1462,19 @@ async def test_begin_connection_to_protected_instance_advances_to_login(
     store = FakeImageStore()
     store.clear = lambda: base_urls_when_cleared.append(client.base_url)  # type: ignore[method-assign]
     dummy_app.image_store = store  # type: ignore[assignment]
+    recovery_cancelled_at: list[str] = []
+    recovery_started = asyncio.Event()
+
+    async def stale_recovery() -> None:
+        recovery_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            recovery_cancelled_at.append(client.base_url)
+
+    recovery_task = asyncio.create_task(stale_recovery())
+    dummy_app._websocket_recovery_task = recovery_task
+    await recovery_started.wait()
 
     async def fetch_capabilities() -> tuple[dict[str, object], bool, str]:
         return capabilities, False, ""
@@ -1408,6 +1494,9 @@ async def test_begin_connection_to_protected_instance_advances_to_login(
     status = dummy_app._test_widgets["#connection-status"]  # type: ignore[index]
     input_widget = dummy_app._test_widgets["#message-input"]  # type: ignore[index]
     assert client.base_url == "http://localhost:5080"
+    assert recovery_task.cancelled()
+    assert recovery_cancelled_at == [""]
+    assert dummy_app._websocket_recovery_task is None
     assert base_urls_when_cleared == [""]
     assert dummy_app._image_load_epoch == epoch_before_host_change + 1
     assert client.disconnect_calls == 1
@@ -2168,6 +2257,37 @@ def test_message_queue_update_ignores_other_context(
     assert dummy_app.message_queue == []
 
 
+async def test_connection_header_is_hidden_while_choosing_a_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = AgentZeroCLI(config=CLIConfig(instance_url="http://example.test"), discover_instances=False)
+    monkeypatch.setattr(app, "_startup", AsyncMock())
+    monkeypatch.setattr(app, "_start_cli_update_check", lambda: None)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        status = app.query_one("#connection-status", ConnectionStatus)
+        assert not status.display
+
+        app._set_splash_state(manual_entry_expanded=True)
+        assert not status.display
+
+        for stage, connection_status, visible in (
+            ("connecting", "connecting", True),
+            ("error", "disconnected", True),
+            ("host", "disconnected", False),
+        ):
+            app._sync_connection_status(connection_status)
+            app._set_splash_state(stage=stage)
+            assert status.display is visible
+
+        app.connected = True
+        app.current_context_has_messages = True
+        app._sync_connection_status("connected")
+        app._sync_body_mode()
+        assert status.display
+
+
 async def test_message_queue_bar_sits_directly_below_model_switcher() -> None:
     app = AgentZeroCLI(config=CLIConfig(instance_url="http://127.0.0.1:19999"), discover_instances=False)
 
@@ -2189,7 +2309,7 @@ async def test_message_queue_bar_sits_directly_below_model_switcher() -> None:
         await pilot.pause(0.5)
 
         queue_bar = app.query_one("#message-queue-bar", MessageQueueBar)
-        assert len(model_bar.query(".model-switcher-chip")) == 1
+        assert len([chip for chip in model_bar.query(".model-switcher-chip") if chip.display]) == 1
         assert str(model_bar._main_button.label) == "codex/gpt-5.5"
         assert queue_bar.region.y == model_bar.region.y + model_bar.region.height
 
@@ -2429,6 +2549,72 @@ async def test_switch_context_persists_last_context(
     assert dummy_app.agent_active is False
 
 
+@pytest.mark.parametrize("greeting_delivery", ["snapshot", "live"])
+async def test_new_chat_and_returning_tab_restore_intro_banner(
+    monkeypatch: pytest.MonkeyPatch,
+    greeting_delivery: str,
+) -> None:
+    app = AgentZeroCLI(config=CLIConfig(instance_url="http://example.test"), discover_instances=False)
+    for method in (
+        "_startup",
+        "_refresh_context_tab_metadata",
+        "_refresh_remote_tool_metadata",
+        "_publish_remote_tree_snapshot",
+        "_refresh_projects",
+        "_refresh_goal_bar",
+        "_refresh_model_switcher",
+        "_refresh_token_usage",
+    ):
+        monkeypatch.setattr(app, method, AsyncMock())
+    monkeypatch.setattr(app, "_start_cli_update_check", lambda: None)
+    monkeypatch.setattr(app, "_start_token_refresh", lambda: None)
+    monkeypatch.setattr(app, "_remember_context", lambda _context_id: None)
+    monkeypatch.setattr(app.client, "create_chat", AsyncMock(return_value="ctx-new"))
+    monkeypatch.setattr(app.client, "unsubscribe_context", AsyncMock())
+
+    async def subscribe(context_id: str, **_kwargs: object) -> None:
+        greeting = {
+            "context_id": context_id,
+            "event": "assistant_message",
+            "sequence": 1,
+            "data": {"text": f"Hello from {context_id}"},
+        }
+        if greeting_delivery == "live" and context_id == "ctx-new":
+            app._handle_context_event(greeting)
+        else:
+            app._handle_context_snapshot({"context_id": context_id, "events": [greeting]})
+
+    monkeypatch.setattr(app.client, "subscribe_context", subscribe)
+
+    async with app.run_test(size=(80, 30)) as pilot:
+        app.connected = True
+        app.connector_features = {"chat_create"}
+        app.current_context = "ctx-first"
+        app._remember_context_tab("ctx-first")
+        await subscribe("ctx-first")
+        await pilot.pause()
+        log = app.query_one(ChatLog)
+        assert len(log.query(".agent-zero-banner")) == 1
+
+        tabs = app.query_one(ContextTabs)
+        assert tabs._new_span is not None
+        await pilot.click(tabs, offset=(tabs._new_span[0] + tabs.styles.padding.left + 2, 0))
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.current_context == "ctx-new"
+        assert len(log.query(".agent-zero-banner")) == 1
+        assert "Hello from ctx-new" in log.copyable_text(visible_only=False)
+        assert "Hello from ctx-first" not in log.copyable_text(visible_only=False)
+
+        await pilot.click(tabs, offset=(tabs.styles.padding.left + 2, 0))
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.current_context == "ctx-first"
+        assert len(log.query(".agent-zero-banner")) == 1
+        assert "Hello from ctx-first" in log.copyable_text(visible_only=False)
+        assert "Hello from ctx-new" not in log.copyable_text(visible_only=False)
+
+
 def test_context_tab_metadata_updates_active_tab(dummy_app: DummyAgentZeroCLI) -> None:
     dummy_app.connected = True
     dummy_app.connector_features = {"chat_create"}
@@ -2571,6 +2757,66 @@ async def test_context_complete_inserts_muted_duration_above_final_response(
     assert isinstance(completion, Text)
     assert completion.plain == "Completed in 1h3m2s"
     assert str(completion.style) == "#7f8c98"
+
+
+async def test_context_complete_notifies_terminal_once_for_active_run(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def async_noop(*args, **kwargs) -> None:
+        del args, kwargs
+
+    writes: list[str] = []
+    dummy_app.current_context = "ctx-alpha"
+    dummy_app.agent_active = True
+    dummy_app._driver = SimpleNamespace(write=writes.append)  # type: ignore[assignment]
+    monkeypatch.setattr(event_handlers, "completion_notification_sequence", lambda **kwargs: "notify")
+    monkeypatch.setattr(dummy_app, "_refresh_token_usage", async_noop)
+    monkeypatch.setattr(dummy_app, "_refresh_goal_bar", async_noop)
+    monkeypatch.setattr(dummy_app, "_refresh_context_tab_metadata", async_noop)
+
+    event_handlers.handle_context_complete(dummy_app, {"context_id": "ctx-other"})
+    event_handlers.handle_context_complete(dummy_app, {"context_id": "ctx-alpha"})
+    event_handlers.handle_context_complete(dummy_app, {"context_id": "ctx-alpha"})
+    await asyncio.sleep(0)
+
+    assert writes == ["notify"]
+
+
+def test_completion_notification_selects_protocol_and_terminal_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_zero_cli.rendering.os.getpid", lambda: 1234)
+
+    assert completion_notification_sequence(is_tty=False, environ={}) == ""
+    for disabled in ("0", "false", "NO", " off "):
+        assert (
+            completion_notification_sequence(
+                is_tty=True,
+                environ={"A0_TERMINAL_NOTIFY": disabled},
+            )
+            == ""
+        )
+    assert completion_notification_sequence(
+        is_tty=True,
+        environ={"KITTY_WINDOW_ID": "1"},
+    ) == (
+        "\x1b]99;i=a0-1234:d=0;Agent Zero\x1b\\"
+        "\x1b]99;i=a0-1234:d=1:p=body;Ready for input\x1b\\"
+    )
+    assert completion_notification_sequence(
+        is_tty=True,
+        environ={"TERM_PROGRAM": "iTerm.app"},
+    ) == "\x1b]9;Agent Zero: Ready for input\x1b\\"
+    assert completion_notification_sequence(is_tty=True, environ={}) == (
+        "\x1b]777;notify;Agent Zero;Ready for input\x07"
+    )
+    assert completion_notification_sequence(
+        is_tty=True,
+        environ={"TMUX": "/tmp/tmux"},
+    ) == (
+        "\x1bPtmux;\x1b\x1b]777;notify;Agent Zero;Ready for input\x07\x1b\\"
+    )
 
 
 def test_duration_format_includes_hours_minutes_and_seconds() -> None:
@@ -3208,16 +3454,18 @@ async def test_attach_command_uploads_local_image_paths(
     assert notices == [("Attached 2 images.", False)]
 
 
-async def test_clear_command_clears_visible_chat_log(
+async def test_clear_command_keeps_intro_and_clears_visible_chat_log(
     dummy_app: DummyAgentZeroCLI,
 ) -> None:
     log = dummy_app._test_widgets["#chat-log"]  # type: ignore[index]
     input_widget = dummy_app._test_widgets["#message-input"]  # type: ignore[index]
+    log.intro_visible = True
     input_widget.set_activity("Working")
 
     await dummy_app._dispatch_command("/clear")
 
     assert log.cleared is True
+    assert log.intro_visible is True
     assert input_widget.activity_idle is True
 
 
@@ -4079,9 +4327,13 @@ def test_show_notice_ignores_an_unmounted_chat_log(dummy_app: DummyAgentZeroCLI)
     assert log.writes == []
 
 
-async def test_model_runtime_main_change_does_not_pin_default_utility(
+@pytest.mark.parametrize("preset_name", ["Default", "Power"])
+@pytest.mark.parametrize("edited_slot", ["main", "utility"])
+async def test_model_runtime_edits_configured_preset_and_preserves_other_models(
     dummy_app: DummyAgentZeroCLI,
     monkeypatch: pytest.MonkeyPatch,
+    preset_name: str,
+    edited_slot: str,
 ) -> None:
     dummy_app.current_context = "ctx-1"
     dummy_app.connected = True
@@ -4089,10 +4341,11 @@ async def test_model_runtime_main_change_does_not_pin_default_utility(
     dummy_app._model_switch_allowed = True
 
     default_utility = {"provider": "a0_venice", "name": "venice-uncensored-1-2"}
-    default_chat = {"provider": "openai", "name": "gpt-5.4"}
+    default_chat = {"provider": "openai", "name": "gpt-5.4", "api_base": "https://example.test/v1"}
     updated_main = {"provider": "codex_oauth", "name": "gpt-5.5"}
+    updated_utility = {"provider": "openai", "name": "gpt-5.4-mini"}
     saved_presets: list[list[dict[str, object]]] = []
-    clear_calls: list[tuple[str, str | None]] = []
+    activation_calls: list[tuple[str, str | None]] = []
 
     async def fake_get_model_switcher(context_id: str) -> dict[str, object]:
         assert context_id == "ctx-1"
@@ -4100,11 +4353,11 @@ async def test_model_runtime_main_change_does_not_pin_default_utility(
             "ok": True,
             "allowed": True,
             "override": None,
-            "configured_preset": "Default",
-            "effective_preset": "Default",
+            "configured_preset": preset_name,
+            "effective_preset": preset_name,
             "presets": [
                 {
-                    "name": "Default",
+                    "name": preset_name,
                     "chat": dict(default_chat),
                     "utility": dict(default_utility),
                 }
@@ -4114,12 +4367,14 @@ async def test_model_runtime_main_change_does_not_pin_default_utility(
         }
 
     async def fake_push_screen_wait(self: object, screen: object) -> ModelRuntimeResult:
-        del self, screen
+        assert screen._preset_name == preset_name
+        assert screen._main_model == default_chat
+        assert screen._utility_model == default_utility
         return ModelRuntimeResult(
-            main_model=dict(updated_main),
-            utility_model=dict(default_utility),
-            main_changed=True,
-            utility_changed=False,
+            main_model=dict(updated_main if edited_slot == "main" else default_chat),
+            utility_model=dict(updated_utility if edited_slot == "utility" else default_utility),
+            main_changed=edited_slot == "main",
+            utility_changed=edited_slot == "utility",
         )
 
     async def fake_save_model_presets(presets: list[dict[str, object]]) -> dict[str, object]:
@@ -4127,16 +4382,16 @@ async def test_model_runtime_main_change_does_not_pin_default_utility(
         return {"ok": True}
 
     async def fake_set_model_preset(context_id: str, preset_name: str | None) -> dict[str, object]:
-        clear_calls.append((context_id, preset_name))
+        activation_calls.append((context_id, preset_name))
         return {
             "ok": True,
             "allowed": True,
-            "override": None,
-            "configured_preset": "Default",
-            "effective_preset": "Default",
+            "override": {"preset_name": preset_name},
+            "configured_preset": preset_name,
+            "effective_preset": preset_name,
             "presets": saved_presets[-1],
-            "main_model": dict(updated_main),
-            "utility_model": dict(default_utility),
+            "main_model": saved_presets[-1][0]["chat"],
+            "utility_model": saved_presets[-1][0]["utility"],
         }
 
     async def async_noop(*args, **kwargs) -> None:
@@ -4150,10 +4405,10 @@ async def test_model_runtime_main_change_does_not_pin_default_utility(
 
     await dummy_app._cmd_models(focus_target="main")
 
-    assert clear_calls == [("ctx-1", None)]
+    assert activation_calls == [("ctx-1", preset_name)]
     assert len(saved_presets) == 1
-    assert saved_presets[0][0]["chat"] == updated_main
-    assert saved_presets[0][0]["utility"] == default_utility
+    assert saved_presets[0][0]["chat"] == (updated_main if edited_slot == "main" else default_chat)
+    assert saved_presets[0][0]["utility"] == (updated_utility if edited_slot == "utility" else default_utility)
 
 
 @pytest.mark.parametrize("named_preset", [False, True], ids=["custom", "named-preset"])
@@ -4170,9 +4425,10 @@ async def test_model_runtime_main_change_preserves_other_models(
     utility_override = {"provider": "openai", "name": "gpt-5.4-mini"}
     embedding_override = {"provider": "openai", "name": "text-embedding-3-large"}
     default_chat = {"provider": "openai", "name": "gpt-5.4"}
+    active_chat = {"provider": "anthropic", "name": "claude-sonnet-4"}
     updated_main = {"provider": "codex_oauth", "name": "gpt-5.5"}
     saved_presets: list[list[dict[str, object]]] = []
-    clear_calls: list[tuple[str, str | None]] = []
+    activation_calls: list[tuple[str, str | None]] = []
 
     async def fake_get_model_switcher(context_id: str) -> dict[str, object]:
         assert context_id == "ctx-1"
@@ -4183,6 +4439,7 @@ async def test_model_runtime_main_change_preserves_other_models(
                 {"preset_name": "Power"}
                 if named_preset
                 else {
+                    "chat": dict(active_chat),
                     "utility": dict(utility_override),
                     "embedding": dict(embedding_override),
                 }
@@ -4196,15 +4453,22 @@ async def test_model_runtime_main_change_preserves_other_models(
                     "utility": dict(utility_override),
                     "embedding": dict(embedding_override),
                 },
-                {"name": "Power"},
+                {
+                    "name": "Power",
+                    "chat": dict(active_chat),
+                    "utility": dict(utility_override),
+                    "embedding": dict(embedding_override),
+                },
             ],
-            "main_model": dict(default_chat),
+            "main_model": dict(active_chat),
             "utility_model": dict(utility_override),
             "embedding_model": dict(embedding_override),
         }
 
     async def fake_push_screen_wait(self: object, screen: object) -> ModelRuntimeResult:
-        del self, screen
+        assert screen._preset_name == ("Power" if named_preset else "Default")
+        assert screen._main_model == active_chat
+        assert screen._utility_model == utility_override
         return ModelRuntimeResult(
             main_model=dict(updated_main),
             utility_model=dict(utility_override),
@@ -4218,13 +4482,13 @@ async def test_model_runtime_main_change_preserves_other_models(
 
     async def fake_set_model_preset(context_id: str, preset_name: str | None) -> dict[str, object]:
         assert context_id == "ctx-1"
-        clear_calls.append((context_id, preset_name))
+        activation_calls.append((context_id, preset_name))
         return {
             "ok": True,
             "allowed": True,
-            "override": None,
+            "override": {"preset_name": preset_name},
             "configured_preset": "Default",
-            "effective_preset": "Default",
+            "effective_preset": preset_name,
             "presets": saved_presets[-1],
             "main_model": dict(updated_main),
             "utility_model": dict(utility_override),
@@ -4242,12 +4506,157 @@ async def test_model_runtime_main_change_preserves_other_models(
 
     await dummy_app._cmd_models(focus_target="main")
 
-    assert clear_calls == [("ctx-1", None)]
+    assert activation_calls == [("ctx-1", "Power" if named_preset else "Default")]
     assert len(saved_presets) == 1
-    saved_default = saved_presets[0][0]
-    assert saved_default["chat"] == updated_main
-    assert saved_default["utility"] == utility_override
-    assert saved_default["embedding"] == embedding_override
+    saved_preset = saved_presets[0][1 if named_preset else 0]
+    assert saved_preset["chat"] == updated_main
+    assert saved_preset["utility"] == utility_override
+    assert saved_preset["embedding"] == embedding_override
+    if named_preset:
+        assert saved_presets[0][0]["chat"] == default_chat
+
+
+@pytest.mark.parametrize("slot", ["main", "utility"])
+async def test_model_runtime_context_window_inherits_and_persists_only_active_slot(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+    slot: str,
+) -> None:
+    from copy import deepcopy
+
+    dummy_app.current_context = "ctx-1"
+    dummy_app.connected = True
+    dummy_app.connector_features = {"model_switcher"}
+    dummy_app._model_switch_allowed = True
+    presets = [
+        {
+            "name": "Default",
+            "chat": {"provider": "openai", "name": "main", "ctx_length": 128000},
+            "utility": {"provider": "openai", "name": "utility", "ctx_length": 64000},
+        },
+        {
+            "name": "Power",
+            "chat": {"provider": "openai", "name": "power", "kwargs": {"temperature": 0}, "vision": False},
+            "utility": {"provider": "openai", "name": "utility", "ctx_length": 32000},
+            "vision": {"provider": "openai", "name": "sidecar", "override_main": False},
+            "embedding": {"provider": "openai", "name": "embedding"},
+        },
+    ]
+    saved = []
+
+    async def get_state(context_id: str) -> dict:
+        return {
+            "allowed": True, "effective_preset": "Power", "presets": deepcopy(presets),
+            "main_model": {"provider": "openai", "name": "power"},
+            "utility_model": {"provider": "openai", "name": "utility"},
+        }
+
+    async def edit(self: object, screen: object) -> ModelRuntimeResult:
+        assert screen._main_model["ctx_length"] == 128000
+        assert screen._utility_model["ctx_length"] == 32000
+        return ModelRuntimeResult(
+            main_model={**screen._main_model, **({"ctx_length": 200000} if slot == "main" else {})},
+            utility_model={**screen._utility_model, **({"ctx_length": 100000} if slot == "utility" else {})},
+            main_changed=slot == "main", utility_changed=slot == "utility",
+        )
+
+    async def save(values: list) -> dict:
+        saved.extend(values)
+        return {"ok": True}
+
+    async def activate(context_id: str, name: str) -> dict:
+        assert (context_id, name) == ("ctx-1", "Power")
+        return await get_state(context_id)
+
+    refreshed = []
+
+    async def refresh(**kwargs) -> None:
+        refreshed.append(kwargs)
+
+    monkeypatch.setattr(dummy_app.client, "get_model_switcher", get_state)
+    monkeypatch.setattr(dummy_app.client, "save_model_presets", save)
+    monkeypatch.setattr(dummy_app.client, "set_model_preset", activate)
+    monkeypatch.setattr(DummyAgentZeroCLI, "push_screen_wait", edit)
+    monkeypatch.setattr(dummy_app, "_refresh_token_usage", refresh)
+    await dummy_app._cmd_models()
+
+    expected = deepcopy(presets)
+    expected[1]["chat" if slot == "main" else "utility"]["ctx_length"] = 200000 if slot == "main" else 100000
+    assert saved == expected
+    assert refreshed == [{"context_id": "ctx-1"}]
+
+
+@pytest.mark.parametrize("change", ["native", "sidecar", "clear"])
+async def test_model_runtime_persists_vision_settings_in_active_preset(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    from copy import deepcopy
+
+    dummy_app.current_context = "ctx-1"
+    dummy_app.connected = True
+    dummy_app.connector_features = {"model_switcher"}
+    dummy_app._model_switch_allowed = True
+    presets = [
+        {"name": "Default", "chat": {"provider": "openai", "name": "main", "vision": False}},
+        {
+            "name": "Power",
+            "chat": {},
+            "vision": {"provider": "openai", "name": "old", "override_main": False, "timeout": 90, "kwargs": {"temperature": 0}},
+            "utility": {"provider": "openai", "name": "utility"},
+            "embedding": {"provider": "openai", "name": "embedding"},
+        },
+    ]
+    saved = []
+
+    async def get_state(context_id: str) -> dict:
+        return {
+            "allowed": True, "effective_preset": "Power", "presets": deepcopy(presets),
+            "main_model": {"provider": "openai", "name": "main"},
+            "utility_model": presets[1]["utility"],
+        }
+
+    async def edit(self: object, screen: object) -> ModelRuntimeResult:
+        assert screen._supports_vision is False
+        assert screen._vision_model == {"provider": "openai", "name": "old"}
+        return ModelRuntimeResult(
+            main_model=screen._main_model, utility_model=screen._utility_model,
+            main_changed=False, utility_changed=False,
+            main_vision=True if change == "native" else None,
+            vision_model=None if change == "native" else {} if change == "clear" else {
+                "provider": "openai", "name": "new", "override_main": True, "vision": True,
+            },
+        )
+
+    async def save(values: list) -> dict:
+        saved.extend(values)
+        return {"ok": True}
+
+    async def activate(context_id: str, name: str) -> dict:
+        assert (context_id, name) == ("ctx-1", "Power")
+        return await get_state(context_id)
+
+    async def refresh(**kwargs) -> None:
+        pass
+
+    monkeypatch.setattr(dummy_app.client, "get_model_switcher", get_state)
+    monkeypatch.setattr(dummy_app.client, "save_model_presets", save)
+    monkeypatch.setattr(dummy_app.client, "set_model_preset", activate)
+    monkeypatch.setattr(DummyAgentZeroCLI, "push_screen_wait", edit)
+    monkeypatch.setattr(dummy_app, "_refresh_token_usage", refresh)
+    await dummy_app._cmd_models()
+    assert saved[0] == presets[0]
+    assert saved[1]["utility"] == presets[1]["utility"]
+    assert saved[1]["embedding"] == presets[1]["embedding"]
+    if change == "native":
+        assert saved[1]["chat"]["vision"] is True
+        assert saved[1]["vision"] == presets[1]["vision"]
+    else:
+        assert saved[1]["chat"] == presets[1]["chat"]
+        assert saved[1]["vision"] == ({} if change == "clear" else {
+            **presets[1]["vision"], "name": "new", "override_main": True, "vision": True,
+        })
 
 
 async def test_chat_list_command_supports_project_filter_and_sort_flags(
@@ -4608,6 +5017,8 @@ async def test_computer_use_slash_commands_refresh_hello_metadata_when_connected
             },
             "host_browser": _host_browser_metadata(False),
             "remote_files": {
+                "file_browser": 1,
+                "root_path": dummy_app._remote_files.scan_root,
                 "enabled": True,
                 "write_enabled": True,
                 "mode": "read_write",
@@ -4629,6 +5040,8 @@ async def test_computer_use_slash_commands_refresh_hello_metadata_when_connected
             },
             "host_browser": _host_browser_metadata(False),
             "remote_files": {
+                "file_browser": 1,
+                "root_path": dummy_app._remote_files.scan_root,
                 "enabled": True,
                 "write_enabled": True,
                 "mode": "read_write",
@@ -4638,42 +5051,6 @@ async def test_computer_use_slash_commands_refresh_hello_metadata_when_connected
             },
         },
     ]
-
-
-async def test_browser_host_on_repairs_missing_playwright(
-    dummy_app: DummyAgentZeroCLI,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    host_browser = dummy_app._host_browser
-    host_browser.playwright_available = False
-    notices: list[tuple[str, bool]] = []
-    monkeypatch.setattr(dummy_app, "_show_notice", lambda message, *, error=False: notices.append((message, error)))
-
-    await dummy_app._dispatch_command("/browser host on")
-
-    assert host_browser.enabled is True
-    assert host_browser.install_calls == 1
-    assert host_browser.playwright_available is True
-    assert "Installing now: uv pip install --python /tmp/python playwright" in notices[0][0]
-    assert "Python Playwright installed for host browser control" in notices[1][0]
-    assert notices[-1][0].startswith("Host browser enabled.")
-
-
-async def test_browser_host_on_skips_playwright_for_remote_debugging(
-    dummy_app: DummyAgentZeroCLI,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    host_browser = dummy_app._host_browser
-    host_browser.playwright_available = False
-    host_browser.remote_debugging = True
-    notices: list[tuple[str, bool]] = []
-    monkeypatch.setattr(dummy_app, "_show_notice", lambda message, *, error=False: notices.append((message, error)))
-
-    await dummy_app._dispatch_command("/browser host on")
-
-    assert host_browser.enabled is True
-    assert host_browser.install_calls == 0
-    assert not any("Installing now" in notice[0] for notice in notices)
 
 
 async def test_browser_host_on_off_syncs_agent_zero_browser_mode(
@@ -4711,27 +5088,24 @@ async def test_browser_host_on_off_syncs_agent_zero_browser_mode(
         ("ctx-browser", "container"),
     ]
     assert dummy_app._host_browser.enabled is False
+    assert dummy_app._host_browser.cdp_releases == 1
     assert "Host browser enabled." in notices[0][0]
     assert "Browser set to Bring Your Own Browser for project Research." in notices[0][0]
-    assert "Browser model-use settings" in notices[0][0]
     assert "Host browser disabled." in notices[1][0]
     assert "Browser set to Docker browser for project Research." in notices[1][0]
 
 
-async def test_browser_repair_command_installs_missing_playwright(
+async def test_browser_repair_refreshes_discovery(
     dummy_app: DummyAgentZeroCLI,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host_browser = dummy_app._host_browser
-    host_browser.playwright_available = False
     notices: list[tuple[str, bool]] = []
     monkeypatch.setattr(dummy_app, "_show_notice", lambda message, *, error=False: notices.append((message, error)))
 
     await dummy_app._dispatch_command("/browser repair")
 
-    assert host_browser.install_calls == 1
-    assert "Installing now: uv pip install --python /tmp/python playwright" in notices[0][0]
-    assert notices[-1][0].startswith("Host browser repair completed.")
+    assert notices[-1][0].startswith("Host browser discovery refreshed.")
 
 
 async def test_browser_runtime_commands_update_agent_zero_config(
@@ -4771,7 +5145,6 @@ async def test_browser_runtime_commands_update_agent_zero_config(
     ]
     assert "Browser set to Bring Your Own Browser for project Research." in notices[0][0]
     assert "Browser set to Docker browser for project Research." in notices[1][0]
-    assert all("Browser model-use settings" in notice[0] for notice in notices)
 
 
 async def test_browser_direct_command_sets_host_browser_selection(
@@ -4798,7 +5171,6 @@ async def test_browser_direct_command_sets_host_browser_selection(
 
     dummy_app.connector_features = {"browser_runtime_config"}
     dummy_app.current_context = "ctx-browser"
-    dummy_app._host_browser.playwright_available = False
     dummy_app.client.set_browser_runtime = fake_set_browser_runtime  # type: ignore[method-assign]
     monkeypatch.setattr(
         dummy_app,
@@ -4808,7 +5180,6 @@ async def test_browser_direct_command_sets_host_browser_selection(
 
     await dummy_app._dispatch_command("/browser list")
     await dummy_app._dispatch_command("/browser 1")
-    dummy_app._host_browser.playwright_available = True
     await dummy_app._dispatch_command("/browser auto")
 
     assert "0 auto - Automatic" in notices[0][0]
@@ -4828,7 +5199,6 @@ async def test_browser_direct_command_sets_host_browser_selection(
         ),
     ]
     assert dummy_app._host_browser.enabled is True
-    assert dummy_app._host_browser.install_calls == 0
     assert any(
         "Browser host target set to Chrome (allowed) - localhost:9222 for project Research." in notice[0]
         for notice in notices
@@ -5199,6 +5569,8 @@ async def test_remote_safety_toggles_refresh_hello_metadata_when_connected(
             "computer_use": computer_use_metadata,
             "host_browser": _host_browser_metadata(False),
             "remote_files": {
+                "file_browser": 1,
+                "root_path": dummy_app._remote_files.scan_root,
                 "enabled": True,
                 "write_enabled": False,
                 "mode": "read_only",
@@ -5212,6 +5584,8 @@ async def test_remote_safety_toggles_refresh_hello_metadata_when_connected(
             "computer_use": computer_use_metadata,
             "host_browser": _host_browser_metadata(False),
             "remote_files": {
+                "file_browser": 1,
+                "root_path": dummy_app._remote_files.scan_root,
                 "enabled": True,
                 "write_enabled": False,
                 "mode": "read_only",
@@ -5489,6 +5863,9 @@ async def test_recover_websocket_preserves_active_context(
             self.connect_calls = 0
             self.hello_calls: list[dict[str, object]] = []
             self.subscribe_calls: list[str] = []
+            # A0Client exposes base_url; the recovery loop watches it to stop
+            # when the user reconnects to a different host meanwhile.
+            self.base_url = "http://agent.test"
 
         async def connect_websocket(self) -> None:
             self.connect_calls += 1
@@ -5566,6 +5943,164 @@ async def test_recover_websocket_preserves_active_context(
     assert status.status == "connected"
     assert splash.state.stage == "ready"
     assert splash.state.message == "Reconnected."
+
+
+async def test_recover_websocket_retries_past_bounded_delays(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FlakyClient:
+        def __init__(self) -> None:
+            self.base_url = "http://agent.test"
+            self.connect_calls = 0
+
+        async def connect_websocket(self) -> None:
+            self.connect_calls += 1
+            if self.connect_calls < 4:
+                raise ConnectionError("refused")
+
+        async def send_hello(self, **payload: object) -> dict[str, object]:
+            return {"exec_config": {"version": 1}}
+
+        async def subscribe_context(self, context_id: str, **kwargs) -> dict[str, object]:
+            del kwargs
+            return {}
+
+    class FakePythonTty:
+        def set_exec_config(self, config: object) -> None:
+            del config
+
+    client = FlakyClient()
+    monkeypatch.setattr("agent_zero_cli.connection._RECOVERY_DELAYS_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr("agent_zero_cli.connection._RECOVERY_STEADY_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(dummy_app, "_stop_remote_tree_publisher", lambda: None)
+    monkeypatch.setattr(dummy_app, "_start_remote_tree_publisher", lambda: None)
+
+    async def fake_publish_remote_tree_snapshot(**kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        dummy_app, "_publish_remote_tree_snapshot", fake_publish_remote_tree_snapshot
+    )
+    stages: list[str] = []
+    original_set_splash_stage = dummy_app._set_splash_stage
+
+    def record_splash_stage(stage: str, **kwargs: object) -> None:
+        stages.append(stage)
+        original_set_splash_stage(stage, **kwargs)
+
+    monkeypatch.setattr(dummy_app, "_set_splash_stage", record_splash_stage)
+
+    dummy_app.config.instance_url = "http://agent.test"
+    dummy_app.client = client  # type: ignore[assignment]
+    dummy_app._python_tty = FakePythonTty()  # type: ignore[assignment]
+    dummy_app.connected = True
+    dummy_app.agent_active = True
+    dummy_app.current_context = "ctx-1"
+    dummy_app.current_context_has_messages = True
+    dummy_app._context_run_complete = False
+
+    await connection._recover_websocket(dummy_app)
+
+    # Two bounded delays are configured, but recovery must keep trying on the
+    # steady cadence instead of giving up after exhausting them.
+    assert client.connect_calls == 4
+    assert dummy_app.connected is True
+    assert stages == ["connecting", "connecting", "error", "error", "ready"]
+
+
+async def test_recover_websocket_stops_when_host_changes(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class HostChangingClient:
+        def __init__(self) -> None:
+            self.base_url = "http://agent.test"
+            self.connect_calls = 0
+            self.hello_calls = 0
+
+        async def connect_websocket(self) -> None:
+            self.connect_calls += 1
+            # The user connected to a different host meanwhile; that
+            # connection owns the client now.
+            self.base_url = "http://other.test"
+            raise ConnectionError("stale connection")
+
+        async def send_hello(self, **payload: object) -> dict[str, object]:
+            self.hello_calls += 1
+            return {}
+
+    client = HostChangingClient()
+    monkeypatch.setattr("agent_zero_cli.connection._RECOVERY_DELAYS_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr("agent_zero_cli.connection._RECOVERY_STEADY_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(dummy_app, "_stop_remote_tree_publisher", lambda: None)
+
+    dummy_app.config.instance_url = "http://agent.test"
+    dummy_app.client = client  # type: ignore[assignment]
+    dummy_app.connected = False
+    dummy_app.agent_active = False
+    dummy_app.current_context = "ctx-1"
+    dummy_app.current_context_has_messages = True
+    dummy_app._context_run_complete = False
+
+    await connection._recover_websocket(dummy_app)
+
+    assert client.connect_calls == 1
+    assert client.hello_calls == 0
+    assert dummy_app._websocket_recovery_task is None
+
+
+async def test_recover_websocket_rechecks_host_after_sleep(
+    dummy_app: DummyAgentZeroCLI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingClient:
+        def __init__(self) -> None:
+            self.base_url = "http://agent.test"
+            self.connect_calls = 0
+            self.hello_calls = 0
+
+        async def connect_websocket(self) -> None:
+            self.connect_calls += 1
+            raise ConnectionError("refused")
+
+        async def send_hello(self, **payload: object) -> dict[str, object]:
+            self.hello_calls += 1
+            return {}
+
+    client = FailingClient()
+    monkeypatch.setattr("agent_zero_cli.connection._RECOVERY_DELAYS_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr("agent_zero_cli.connection._RECOVERY_STEADY_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(dummy_app, "_stop_remote_tree_publisher", lambda: None)
+
+    sleep_calls = 0
+
+    async def fake_sleep(delay: float) -> None:
+        del delay
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 2:
+            # The host switch lands while recovery is asleep: begin_connection
+            # updates client.base_url immediately but the context only later,
+            # so the post-sleep guard must re-check base_url, not just context.
+            client.base_url = "http://other.test"
+
+    monkeypatch.setattr("agent_zero_cli.connection.asyncio.sleep", fake_sleep)
+
+    dummy_app.config.instance_url = "http://agent.test"
+    dummy_app.client = client  # type: ignore[assignment]
+    dummy_app.connected = False
+    dummy_app.agent_active = False
+    dummy_app.current_context = "ctx-1"
+    dummy_app.current_context_has_messages = True
+    dummy_app._context_run_complete = False
+
+    await connection._recover_websocket(dummy_app)
+
+    assert sleep_calls == 2
+    assert client.connect_calls == 1
+    assert client.hello_calls == 0
+    assert dummy_app._websocket_recovery_task is None
 
 
 def test_copy_to_clipboard_mirrors_to_native_windows_clipboard(
@@ -5749,6 +6284,28 @@ async def test_chat_log_inserts_completion_immediately_before_response() -> None
         timeline = [child for child in log.children if isinstance(child, TranscriptEntry)]
         assert timeline[-2].copy_text() == "Completed in 1m2s"
         assert "Final response" in timeline[-1].copy_text()
+
+
+async def test_chat_log_clear_preserves_only_banner_and_initial_greeting() -> None:
+    app = TranscriptSelectionApp()
+
+    async with app.run_test() as pilot:
+        log = app.query_one("#chat-log", ChatLog)
+        log.ensure_intro_banner()
+        render_connector_event(
+            log,
+            {"event": "assistant_message", "sequence": "1", "data": {"text": "Welcome"}},
+        )
+        log.append_or_update(2, Panel("Conversation", padding=(0, 1)))
+        await pilot.pause()
+
+        log.clear(preserve_intro=True)
+        await pilot.pause()
+
+        assert set(log._seq_to_widget) == {1}
+        assert log._intro_widget in log.children
+        assert "Welcome" in log.copyable_text(visible_only=False)
+        assert "Conversation" not in log.copyable_text(visible_only=False)
 
 
 async def test_chat_log_requests_another_history_page_only_once(

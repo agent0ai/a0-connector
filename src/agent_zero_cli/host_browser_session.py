@@ -3,13 +3,25 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
+import os
 import platform
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
+from agent_zero_cli.file_browser import checked_path
+from agent_zero_cli.host_browser_files import save_screenshot, UploadSnapshots
+from agent_zero_cli.remote_files import RemoteFileUtility
 from agent_zero_cli.host_browser_cdp import CDPConnection, CDPContext, CDPPage
+from agent_zero_cli.host_browser_safari import (
+    SafariDriver,
+    SafariDriverError,
+    SafariPage,
+)
 from agent_zero_cli.host_browser_common import (
     DEFAULT_VIEWPORT,
     BrowserProfile,
@@ -26,111 +38,61 @@ from agent_zero_cli.host_browser_common import (
     normalize_upload_paths,
     normalize_url,
     profile_lock_state_for_profile,
+    remote_debugging_endpoint_from_active_port_file,
+    remote_debugging_endpoint_from_user_data_dir,
+    remote_debugging_endpoint_label,
     remote_debugging_enable_hint,
     require_ref,
     screenshot_output_path,
 )
 
+_SCREENSHOT_ARTIFACT_MAX_BYTES = 25 * 1024 * 1024
+DEFAULT_EVALUATE_TIMEOUT_SECONDS = 30.0
+EVALUATE_RECOVERY_TIMEOUT_SECONDS = 5.0
+EVALUATE_TERMINATION_GRACE_SECONDS = 0.25
+
+
+def normalize_evaluate_timeout(value: Any) -> float:
+    try:
+        timeout = float(value) if not isinstance(value, bool) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        timeout = 0.0
+    if not math.isfinite(timeout) or not 0.1 <= timeout <= 60:
+        raise ValueError("evaluate_timeout_seconds must be between 0.1 and 60 seconds")
+    return timeout
+
+
 @dataclass
 class HostBrowserPage:
     id: int
     page: Any
+    evaluate_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
 class _RuntimeAdapter:
-    close_pages_on_session_close = True
+    async def is_started(self, session: "HostBrowserSession") -> bool:
+        raise NotImplementedError
 
     async def start(self, session: "HostBrowserSession") -> None:
         raise NotImplementedError
-
-    async def refresh_pages(self, session: "HostBrowserSession") -> None:
-        del session
-
-    async def current_url(self, page: Any) -> str:
-        return str(getattr(page, "url", "") or "")
-
-    async def close_runtime(self, session: "HostBrowserSession") -> None:
-        if self.close_pages_on_session_close:
-            for browser_id in list(session.pages):
-                with contextlib.suppress(Exception):
-                    await session.pages[browser_id].page.close()
-        session.pages.clear()
-        if session.context is not None:
-            with contextlib.suppress(Exception):
-                await session.context.close()
-            session.context = None
-        if session.playwright is not None:
-            with contextlib.suppress(Exception):
-                await session.playwright.stop()
-            session.playwright = None
-        session.browser = None
-        session.last_interacted_browser_id = None
-
-
-class _PlaywrightRuntimeAdapter(_RuntimeAdapter):
-    async def start(self, session: "HostBrowserSession") -> None:
-        if session.playwright_starter is not None:
-            starter = session.playwright_starter
-        else:
-            from playwright.async_api import async_playwright
-
-            starter = async_playwright
-        session.playwright = await starter().start()
-        launch_args = chromium_launch_args(session.profile.profile_directory)
-        session.context = await session.playwright.chromium.launch_persistent_context(
-            user_data_dir=str(session.profile.user_data_dir),
-            executable_path=session.profile.executable_path,
-            headless=False,
-            accept_downloads=True,
-            viewport=DEFAULT_VIEWPORT,
-            screen=DEFAULT_VIEWPORT,
-            no_viewport=False,
-            args=launch_args,
-        )
-
-
-class _CDPRuntimeAdapter(_RuntimeAdapter):
-    close_pages_on_session_close = False
-
-    async def start(self, session: "HostBrowserSession") -> None:
-        connection = CDPConnection(session.profile.cdp_endpoint)
-        try:
-            await connection.connect()
-        except Exception as exc:
-            with contextlib.suppress(Exception):
-                await connection.close()
-            raise RuntimeError(
-                "Cannot connect to the host browser remote-debugging endpoint "
-                f"{session.profile.cdp_endpoint}. {remote_debugging_enable_hint()} "
-                f"Original error: {exc}"
-            ) from exc
-        session.browser = connection
-        session.context = CDPContext(connection)
-        await session.context.discover_pages()
 
     async def refresh_pages(self, session: "HostBrowserSession") -> None:
         discovered_pages = await session.context.discover_pages()
         visible_pages = set(discovered_pages)
         for browser_id, browser_page in list(session.pages.items()):
             if browser_page.page not in visible_pages:
-                session.pages.pop(browser_id, None)
-                if session.last_interacted_browser_id == browser_id:
-                    session.last_interacted_browser_id = None
+                await session._unregister_page_async(browser_id)
         for page in discovered_pages:
             await session._register_page(page)
         if session.last_interacted_browser_id not in session.pages:
             session.last_interacted_browser_id = next(iter(sorted(session.pages)), None)
 
     async def current_url(self, page: Any) -> str:
-        if isinstance(page, CDPPage):
-            with contextlib.suppress(Exception):
-                current_url = await page.evaluate("() => location.href")
-                if current_url:
-                    page.url = str(current_url)
-        return await super().current_url(page)
+        return str(getattr(page, "url", "") or "")
 
     async def close_runtime(self, session: "HostBrowserSession") -> None:
         session.pages.clear()
+        await session._uploads.release()
         if session.browser is not None:
             with contextlib.suppress(Exception):
                 await session.browser.close()
@@ -139,12 +101,185 @@ class _CDPRuntimeAdapter(_RuntimeAdapter):
         session.last_interacted_browser_id = None
 
 
+class _CDPRuntimeAdapter(_RuntimeAdapter):
+    async def start(self, session: "HostBrowserSession") -> None:
+        if not session.profile.is_remote_debugging:
+            await self._launch(session)
+            return
+        profile = _refreshed_remote_debugging_profile(session.profile)
+        session.profile = profile
+        for attempt in range(2):
+            connection = CDPConnection(profile.cdp_endpoint)
+            try:
+                await connection.connect()
+                break
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    await connection.close()
+                refreshed = _refreshed_remote_debugging_profile(profile)
+                if attempt or refreshed == profile:
+                    detail = str(exc).strip() or type(exc).__name__
+                    raise RuntimeError(
+                        "Cannot connect to the host browser remote-debugging endpoint "
+                        f"{profile.cdp_endpoint}. {remote_debugging_enable_hint()} "
+                        f"Original error: {detail}"
+                    ) from exc
+                profile = refreshed
+                session.profile = profile
+        session.browser = connection
+        session.context = CDPContext(connection)
+        await session.context.discover_pages()
+
+    async def _launch(self, session: "HostBrowserSession") -> None:
+        profile = session.profile
+        previous_endpoint = remote_debugging_endpoint_from_user_data_dir(profile.user_data_dir)
+        session.process = await asyncio.create_subprocess_exec(
+            profile.executable_path,
+            f"--user-data-dir={profile.user_data_dir}",
+            *chromium_launch_args(profile.profile_directory),
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--window-size={DEFAULT_VIEWPORT['width']},{DEFAULT_VIEWPORT['height']}",
+            "about:blank",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(30):
+                while session.process.returncode is None:
+                    endpoint = remote_debugging_endpoint_from_user_data_dir(profile.user_data_dir)
+                    if endpoint and endpoint != previous_endpoint:
+                        connection = CDPConnection(endpoint)
+                        try:
+                            await connection.connect()
+                            info = await connection.command("SystemInfo.getProcessInfo")
+                            if not any(p["type"] == "browser" and p["id"] == session.process.pid for p in info["processInfo"]):
+                                raise RuntimeError("The debugging endpoint belongs to another Chromium process.")
+                        except BaseException:
+                            await connection.close()
+                            raise
+                        session.browser = connection
+                        marker = profile.user_data_dir / "DevToolsActivePort"
+                        if remote_debugging_endpoint_from_user_data_dir(profile.user_data_dir) == endpoint:
+                            session._owned_marker = _marker_identity(marker)
+                        session.context = CDPContext(connection)
+                        await session.context.discover_pages()
+                        return
+                    await asyncio.sleep(0.05)
+        except TimeoutError as exc:
+            raise RuntimeError("Chromium did not open its local debugging endpoint within 30 seconds.") from exc
+        raise RuntimeError(f"Chromium exited during startup (exit code {session.process.returncode}).")
+
+    async def is_started(self, session: "HostBrowserSession") -> bool:
+        return (
+            session.context is not None and session.browser is not None
+            and session.browser.is_connected
+            and (session.process is None or session.process.returncode is None)
+        )
+
+    async def close_runtime(self, session: "HostBrowserSession") -> None:
+        process = session.process
+        if process is not None and process.returncode is None:
+            if session.browser is not None and session.browser.is_connected:
+                with contextlib.suppress(Exception):
+                    await session.browser.command("Browser.close", timeout=2)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), 3)
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+        marker = session._owned_marker
+        endpoint = session.browser.endpoint if marker is not None else ""
+        session._owned_marker = None
+        session.process = None
+        session._bootstrap_page = None
+        await super().close_runtime(session)
+        if process is not None and process.returncode is not None and marker is not None:
+            _retire_owned_marker(session.profile.user_data_dir, marker, endpoint)
+
+
+class _SafariRuntimeAdapter(_RuntimeAdapter):
+    async def is_started(self, session: "HostBrowserSession") -> bool:
+        process = getattr(session.browser, "process", None)
+        if session.context is None or process is None or process.returncode is not None:
+            return False
+        try:
+            await session.browser.session_request("GET", "window/handles")
+        except SafariDriverError:
+            return False
+        return True
+
+    async def start(self, session: "HostBrowserSession") -> None:
+        driver = SafariDriver()
+        session.browser = driver
+        session.context = await driver.start()
+
+    async def current_url(self, page: Any) -> str:
+        if isinstance(page, SafariPage):
+            return await page.current_url()
+        return await super().current_url(page)
+
+
+def _marker_identity(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+    return None
+
+
+def _retire_owned_marker(directory: Path, identity: tuple[int, int, int, int], endpoint: str) -> None:
+    marker = directory / "DevToolsActivePort"
+    if _marker_identity(marker) != identity or remote_debugging_endpoint_from_user_data_dir(directory) != endpoint:
+        return
+    # Claim the directory entry before verifying it again. A replacement stays discoverable.
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".a0-port-", delete=False) as temporary:
+        claimed = Path(temporary.name)
+    try:
+        marker.replace(claimed)
+    except FileNotFoundError:
+        claimed.unlink(missing_ok=True)
+        return
+    except OSError:
+        claimed.unlink(missing_ok=True)
+        raise
+    if _marker_identity(claimed) != identity or remote_debugging_endpoint_from_active_port_file(claimed) != endpoint:
+        try:
+            os.link(claimed, marker, follow_symlinks=False)
+        except FileExistsError:
+            pass
+    claimed.unlink()
+
+
+def _refreshed_remote_debugging_profile(profile: BrowserProfile) -> BrowserProfile:
+    if not profile.is_remote_debugging or profile.user_data_dir == Path():
+        return profile
+    endpoint = remote_debugging_endpoint_from_user_data_dir(profile.user_data_dir)
+    if not endpoint or endpoint == profile.cdp_endpoint:
+        return profile
+    return replace(
+        profile,
+        profile_directory=remote_debugging_endpoint_label(endpoint),
+        cdp_endpoint=endpoint,
+    )
+
+
 @dataclass
 class HostBrowserSession:
     context_id: str
     profile: BrowserProfile
-    playwright_starter: Callable[[], Any] | None = None
-    playwright: Any = None
+    process: asyncio.subprocess.Process | None = None
     browser: Any = None
     context: Any = None
     pages: dict[int, HostBrowserPage] = field(default_factory=dict)
@@ -154,15 +289,19 @@ class HostBrowserSession:
     _dom_helper_sha256: str = ""
     _content_helper_source: str | None = None
     _content_helper_sha256: str = ""
+    file_workspace: Callable[[], RemoteFileUtility | None] | None = None
+    _owned_marker: tuple[int, int, int, int] | None = None
+    _uploads: UploadSnapshots = field(default_factory=UploadSnapshots)
     _start_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _registry_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _bootstrap_page: Any = None
     _closing: bool = False
 
     @property
     def _runtime(self) -> _RuntimeAdapter:
-        if self.profile.is_remote_debugging:
-            return _CDPRuntimeAdapter()
-        return _PlaywrightRuntimeAdapter()
+        if self.profile.is_safari:
+            return _SafariRuntimeAdapter()
+        return _CDPRuntimeAdapter()
 
     async def set_dom_helper_source(self, source: str, source_hash: str = "") -> None:
         normalized_source = str(source or "")
@@ -198,6 +337,8 @@ class HostBrowserSession:
 
     async def dispatch(self, payload: dict[str, Any]) -> Any:
         action = normalize_action(payload.get("action"))
+        if action == "cdp":
+            return await self.cdp(payload)
         if action == "open":
             return await self.open(str(payload.get("url") or ""))
         if action == "list":
@@ -217,6 +358,24 @@ class HostBrowserSession:
         if action in {"screenshot", "screenshot_file", "close", "close_all", "multi"}:
             return await self._dispatch_session_action(action, payload)
         raise ValueError(f"Unsupported host browser action: {action}")
+
+    async def cdp(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.profile.is_safari:
+            raise ValueError("CDP requires a Chromium browser.")
+        method, params = payload.get("cdp_method"), payload.get("params")
+        browser_id, session_id = payload.get("browser_id"), payload.get("session_id")
+        if method is None:
+            if any(value is not None for value in (browser_id, params, session_id)):
+                raise ValueError("Supply cdp_method to send a command, or omit all arguments to read CDP events")
+            return self.browser.raw.drain()
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError("cdp_method must be a non-empty protocol method name")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("CDP params must be a JSON object")
+        if browser_id is not None and session_id is not None:
+            raise ValueError("Choose either browser_id or session_id")
+        target = self._page(self._resolve_browser_id(browser_id)).target_id if browser_id is not None else None
+        return await self.browser.raw.send(method, params, target, session_id)
 
     async def _dispatch_navigation_action(self, action: str, payload: dict[str, Any]) -> Any:
         browser_id = payload.get("browser_id")
@@ -238,7 +397,10 @@ class HostBrowserSession:
         if action == "detail":
             return await self.detail(browser_id, require_ref(payload.get("ref"), "detail"))
         if action == "evaluate":
-            return await self.evaluate(browser_id, str(payload.get("script") or ""))
+            return await self.evaluate(
+                browser_id, payload.get("script"),
+                timeout=payload.get("evaluate_timeout_seconds", DEFAULT_EVALUATE_TIMEOUT_SECONDS),
+            )
         if action == "click":
             return await self.click(
                 browser_id,
@@ -375,6 +537,7 @@ class HostBrowserSession:
                 quality=coerce_int(payload.get("quality"), default=80),
                 full_page=coerce_bool(payload.get("full_page")),
                 path=str(payload.get("path") or ""),
+                image_format=payload.get("image_format", "jpeg"),
             )
         if action == "close":
             return await self.close_browser(payload.get("browser_id"))
@@ -383,14 +546,23 @@ class HostBrowserSession:
         calls = payload.get("calls")
         if not isinstance(calls, list) or not calls:
             raise ValueError("multi requires a non-empty calls list")
-        return await self.multi(calls)
+        return await self.multi([
+            {**call, "evaluate_timeout_seconds": payload.get(
+                "evaluate_timeout_seconds", DEFAULT_EVALUATE_TIMEOUT_SECONDS
+            )} if isinstance(call, dict) else call for call in calls
+        ])
+
+    async def is_started(self) -> bool:
+        return await self._runtime.is_started(self)
 
     async def ensure_started(self) -> None:
-        if self.context is not None:
-            return
+        self._uploads.sync_workspace(self.file_workspace() if self.file_workspace else None)
         async with self._start_lock:
-            if self.context is not None:
+            runtime = self._runtime
+            if await self.is_started():
                 return
+            if self.context is not None:
+                await runtime.close_runtime(self)
             await self._start()
 
     async def _start(self) -> None:
@@ -409,8 +581,6 @@ class HostBrowserSession:
             with contextlib.suppress(Exception):
                 await runtime.close_runtime(self)
             raise
-        self.context.set_default_timeout(30000)
-        self.context.set_default_navigation_timeout(30000)
         self.context.on("close", self._on_context_closed)
         self.context.on("page", self._on_new_page_sync)
         if self._dom_helper_source:
@@ -422,6 +592,8 @@ class HostBrowserSession:
 
         for page in list(getattr(self.context, "pages", []) or []):
             if getattr(page, "url", "") == "about:blank":
+                if not self.profile.is_remote_debugging and not self.profile.is_safari and self._bootstrap_page is None:
+                    self._bootstrap_page = page
                 continue
             await self._register_page(page)
 
@@ -440,7 +612,10 @@ class HostBrowserSession:
                     "state": await self._state(existing_id),
                 }
 
-        page = await self.context.new_page()
+        page = self._bootstrap_page
+        self._bootstrap_page = None
+        if page is None or page.is_closed():
+            page = await self.context.new_page()
         browser_page = await self._register_page(page)
         self.last_interacted_browser_id = browser_page.id
         if target_url != "about:blank":
@@ -561,13 +736,108 @@ class HostBrowserSession:
         self._maybe_promote(resolved_id)
         return result or {}
 
-    async def evaluate(self, browser_id: int | str | None, script: str) -> dict[str, Any]:
+    async def evaluate(
+        self, browser_id: int | str | None, script: str,
+        *, timeout: float = DEFAULT_EVALUATE_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        if not isinstance(script, str) or not script.strip():
+            raise ValueError("evaluate requires a non-empty 'script' string")
+        timeout = normalize_evaluate_timeout(timeout)
+        if self.profile and self.profile.is_safari:
+            raise RuntimeError(
+                "evaluate is unavailable for Safari: this backend cannot forcibly interrupt JavaScript. "
+                "Use a Chromium host browser or the Internal Docker browser."
+            )
         await self.ensure_started()
         resolved_id = self._resolve_browser_id(browser_id)
-        page = self._page(resolved_id)
-        result = await page.evaluate(str(script or "undefined"))
-        self._maybe_promote(resolved_id)
-        return {"result": result, "state": await self._state(resolved_id)}
+        browser_page = self.pages[resolved_id]
+        async with browser_page.evaluate_lock:
+            return await self._evaluate_page(browser_page, script, timeout)
+
+    async def _evaluate_page(
+        self, browser_page: HostBrowserPage, script: str, timeout: float
+    ) -> dict[str, Any]:
+        page = browser_page.page
+
+        async def run():
+            result = await page.evaluate(script, timeout=timeout + 15)
+            self._maybe_promote(browser_page.id)
+            return {"result": result, "state": await self._state(browser_page.id)}
+
+        operation = asyncio.create_task(run())
+        aborted = timed_out = False
+        timeout_error = f"evaluate timed out after {timeout:g} seconds"
+        try:
+            return await asyncio.wait_for(asyncio.shield(operation), timeout)
+        except asyncio.TimeoutError:
+            aborted = timed_out = True
+            raise TimeoutError(timeout_error) from None
+        except asyncio.CancelledError:
+            aborted = True
+            raise
+        finally:
+            cleanup = asyncio.create_task(
+                self._finish_evaluate(browser_page, operation, aborted)
+            )
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break
+            try:
+                recovery_notice = cleanup.result()
+            except Exception as exc:
+                if timed_out:
+                    raise TimeoutError(f"{timeout_error}; {exc}") from None
+                raise
+            if timed_out and recovery_notice:
+                raise TimeoutError(f"{timeout_error}; {recovery_notice}") from None
+            if cancelled:
+                raise asyncio.CancelledError
+
+    async def _finish_evaluate(
+        self, browser_page: HostBrowserPage, operation: asyncio.Task, aborted: bool
+    ) -> str:
+        page = browser_page.page
+        recovery_notice = ""
+
+        async def recover():
+            if operation.done() and not operation.cancelled() and operation.exception() is None:
+                return ""
+            await page.send("Runtime.terminateExecution")
+            done, _ = await asyncio.wait({operation}, timeout=EVALUATE_TERMINATION_GRACE_SECONDS)
+            if done and not operation.cancelled() and not isinstance(
+                operation.exception(), (TimeoutError, asyncio.TimeoutError)
+            ):
+                return ""
+            # An awaited Promise may survive termination; keep the document when
+            # interruption has already settled the original protocol request.
+            await page.reload(wait_until="commit", timeout=EVALUATE_RECOVERY_TIMEOUT_SECONDS * 1000)
+            await asyncio.gather(asyncio.shield(operation), return_exceptions=True)
+            return "affected tab reloaded to cancel pending JavaScript"
+
+        try:
+            if aborted and not page.is_closed():
+                try:
+                    recovery_notice = await asyncio.wait_for(recover(), EVALUATE_RECOVERY_TIMEOUT_SECONDS)
+                except Exception:
+                    if not page.is_closed():
+                        try:
+                            await asyncio.wait_for(page.close(), EVALUATE_RECOVERY_TIMEOUT_SECONDS)
+                        except Exception:
+                            raise RuntimeError(
+                                "Browser evaluate recovery failed; the affected tab could not be closed"
+                            ) from None
+                    await self._unregister_page_async(browser_page.id)
+                    recovery_notice = "affected tab closed after unsuccessful recovery"
+        finally:
+            if not operation.done():
+                operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+        return recovery_notice
 
     async def click(
         self,
@@ -760,8 +1030,10 @@ class HostBrowserSession:
         )
         await page.mouse.move(float(start_point["x"]), float(start_point["y"]))
         await page.mouse.down()
-        await page.mouse.move(float(end_point["x"]), float(end_point["y"]), steps=12)
-        await page.mouse.up()
+        try:
+            await page.mouse.move(float(end_point["x"]), float(end_point["y"]), steps=12)
+        finally:
+            await page.mouse.up()
         await self._settle(page, short=True)
         self._maybe_promote(resolved_id)
         return {"action": {"from": start_point, "to": end_point, "ref": ref if has_ref(ref) else None, "target_ref": target_ref if has_ref(target_ref) else None}, "state": await self._state(resolved_id)}
@@ -796,12 +1068,12 @@ class HostBrowserSession:
         resolved_id = self._resolve_browser_id(browser_id)
         page = self._page(resolved_id)
         event_type_lower = str(event_type or "click").strip().lower()
-        if event_type_lower == "move":
+        if event_type_lower in {"move", "down", "up"}:
             await page.mouse.move(float(x), float(y))
-        elif event_type_lower == "down":
-            await page.mouse.down()
-        elif event_type_lower == "up":
-            await page.mouse.up()
+            if event_type_lower == "down":
+                await page.mouse.down(button=button)
+            elif event_type_lower == "up":
+                await page.mouse.up(button=button)
         else:
             pressed: list[str] = []
             try:
@@ -908,6 +1180,14 @@ class HostBrowserSession:
         self._maybe_promote(resolved_id)
         return {"action": action or {}, "state": await self._state(resolved_id)}
 
+    def _workspace(self, *, writing: bool = False) -> RemoteFileUtility:
+        workspace = self.file_workspace() if self.file_workspace else None
+        if self._closing or workspace is None:
+            raise PermissionError("Host browser file transfers require access to the shared Files folder.")
+        if writing and not workspace.allow_writes:
+            raise PermissionError("Host file writes are disabled. Enable writing in the CLI or Launcher.")
+        return workspace
+
     async def upload_file(
         self,
         browser_id: int | str | None,
@@ -915,7 +1195,8 @@ class HostBrowserSession:
         path: str = "",
         paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        upload_paths = normalize_upload_paths(path=path, paths=paths)
+        workspace = self._workspace()
+        upload_paths = normalize_upload_paths(path=path, paths=paths, workspace=workspace)
         await self.ensure_started()
         resolved_id = self._resolve_browser_id(browser_id)
         page = self._page(resolved_id)
@@ -924,26 +1205,22 @@ class HostBrowserSession:
             "(ref) => globalThis.__spaceBrowserPageContent__.fileInputFor(ref)",
             ref,
         )
-        handle = None
-        try:
-            handle = await page.evaluate_handle(
-                "(ref) => globalThis.__spaceBrowserPageContent__.fileInputElementFor(ref)",
-                ref,
-            )
-            element = handle.as_element() if handle else None
-            if element:
-                await element.set_input_files(upload_paths)
-            elif metadata and metadata.get("selector"):
-                await page.set_input_files(metadata["selector"], upload_paths)
-            else:
-                raise ValueError(f"Browser ref {ref!r} does not resolve to a file input")
-        finally:
-            if handle:
-                with contextlib.suppress(Exception):
-                    await handle.dispose()
+        original_root = workspace.scan_root
+
+        def check_access():
+            if self._workspace() is not workspace or workspace.scan_root != original_root:
+                raise PermissionError("The shared host folder changed during upload.")
+            if resolved_id not in self.pages or page.is_closed():
+                raise RuntimeError("The upload tab closed.")
+
+        async def transfer(snapshots):
+            await page.upload_files(ref, (metadata or {}).get("selector", ""), snapshots)
+
+        await self._uploads.attach(resolved_id, workspace, upload_paths, check_access, transfer)
+        relative_paths = [Path(source).relative_to(original_root).as_posix() for source in upload_paths]
         await self._settle(page, short=True)
         self._maybe_promote(resolved_id)
-        return {"action": {"files": upload_paths, "input": metadata or {}, "ref": ref}, "state": await self._state(resolved_id)}
+        return {"action": {"files": relative_paths, "input": metadata or {}, "ref": ref}, "state": await self._state(resolved_id)}
 
     async def screenshot_file(
         self,
@@ -952,24 +1229,35 @@ class HostBrowserSession:
         quality: int = 80,
         full_page: bool = False,
         path: str = "",
+        image_format: str = "jpeg",
     ) -> dict[str, Any]:
+        raw_path = str(path or "").strip()
+        workspace = self._workspace(writing=True) if raw_path else None
         await self.ensure_started()
         resolved_id = self._resolve_browser_id(browser_id)
         page = self._page(resolved_id)
-        raw_path = str(path or "").strip()
-        output_path, image_type, mime = screenshot_output_path(self.context_id, resolved_id, path)
+        output_path, image_type, mime = screenshot_output_path(self.context_id, resolved_id, path, image_format)
+        if workspace:
+            checked_path(workspace, {"root_path": workspace.scan_root, "path": str(output_path)}, writing=True)
         kwargs: dict[str, Any] = {
             "type": image_type,
             "full_page": bool(full_page),
         }
-        if raw_path:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            kwargs["path"] = str(output_path)
         if image_type == "jpeg":
             kwargs["quality"] = max(20, min(95, int(quality)))
         image = await page.screenshot(**kwargs)
-        if not image and raw_path:
-            image = output_path.read_bytes()
+        if workspace:
+            def check_access():
+                if self._workspace(writing=True) is not workspace:
+                    raise PermissionError("The shared host folder changed during capture.")
+            check_access()
+            saved_path = await asyncio.to_thread(save_screenshot, workspace, output_path, image, check_access)
+        if len(image) > _SCREENSHOT_ARTIFACT_MAX_BYTES:
+            raise ValueError(
+                "Host-browser screenshot is too large to return inline "
+                f"({len(image)} bytes, limit {_SCREENSHOT_ARTIFACT_MAX_BYTES} bytes). "
+                "Use the saved host file through the HTTP bulk-transfer path."
+            )
         result = {
             "browser_id": resolved_id,
             "mime": mime,
@@ -982,7 +1270,7 @@ class HostBrowserSession:
             "state": await self._state(resolved_id),
         }
         if raw_path:
-            result["host_path"] = str(output_path)
+            result["host_path"] = saved_path
         else:
             result["ephemeral"] = True
         return result
@@ -992,10 +1280,8 @@ class HostBrowserSession:
         resolved_id = self._resolve_browser_id(browser_id)
         page = self._page(resolved_id)
         await page.close()
-        self.pages.pop(resolved_id, None)
-        if self.last_interacted_browser_id == resolved_id:
-            self.last_interacted_browser_id = next(iter(sorted(self.pages)), None)
-        return await self.list()
+        await self._unregister_page_async(resolved_id)
+        return {"closed": resolved_id}
 
     async def close_all_browsers(self) -> dict[str, Any]:
         await self.ensure_started()
@@ -1003,11 +1289,13 @@ class HostBrowserSession:
             with contextlib.suppress(Exception):
                 await self.pages[browser_id].page.close()
         self.pages.clear()
+        await self._uploads.release()
         self.last_interacted_browser_id = None
         return {"browsers": [], "last_interacted_browser_id": None}
 
     async def close(self) -> None:
         self._closing = True
+        self._bootstrap_page = None
         await self._runtime.close_runtime(self)
 
     def _maybe_promote(self, resolved_id: int) -> None:
@@ -1097,25 +1385,33 @@ class HostBrowserSession:
 
     async def _state(self, browser_id: int) -> dict[str, Any]:
         browser_page = self.pages.get(int(browser_id))
-        if not browser_page:
+        if browser_page is None or browser_page.page.is_closed():
             raise KeyError(f"Browser {browser_id} is not open.")
         page = browser_page.page
-        current_url = await self._runtime.current_url(page)
-        try:
-            title = await page.title()
-        except Exception:
+        can_go_back = can_go_forward = False
+        if isinstance(page, CDPPage):
+            info = await page.connection.command("Target.getTargetInfo", {"targetId": page.target_id})
+            current_url = info["targetInfo"]["url"]
+            title = info["targetInfo"].get("title", "")
+            with contextlib.suppress(Exception):
+                history = await page.send("Page.getNavigationHistory")
+                index = history["currentIndex"]
+                can_go_back = index > 0
+                can_go_forward = index + 1 < len(history["entries"])
+        else:
+            current_url = await self._runtime.current_url(page)
             title = ""
-        try:
-            history_length = await page.evaluate("() => globalThis.history?.length || 0")
-        except Exception:
-            history_length = 0
+            with contextlib.suppress(Exception):
+                title = await page.title()
+            with contextlib.suppress(Exception):
+                can_go_back = int(await page.evaluate("() => globalThis.history?.length || 0")) > 1
         return {
             "id": browser_page.id,
             "context_id": self.context_id,
             "currentUrl": current_url,
             "title": title,
-            "canGoBack": bool(history_length and int(history_length) > 1),
-            "canGoForward": False,
+            "canGoBack": can_go_back,
+            "canGoForward": can_go_forward,
             "loading": False,
             "runtime": "host",
         }
@@ -1134,6 +1430,7 @@ class HostBrowserSession:
                 try:
                     asyncio.create_task(self._unregister_page_async(browser_id))
                 except RuntimeError:
+                    self._uploads.clear(browser_id)
                     self.pages.pop(browser_id, None)
 
             with contextlib.suppress(Exception):
@@ -1145,6 +1442,7 @@ class HostBrowserSession:
             self.pages.pop(browser_id, None)
             if self.last_interacted_browser_id == browser_id:
                 self.last_interacted_browser_id = next(iter(sorted(self.pages)), None)
+        await self._uploads.release(browser_id)
 
     def _on_new_page_sync(self, page: Any) -> None:
         if self._closing:
@@ -1164,6 +1462,8 @@ class HostBrowserSession:
     def _on_context_closed(self) -> None:
         if self._closing:
             return
+        self._bootstrap_page = None
+        self._uploads.clear()
         self.context = None
         self.pages.clear()
         self.last_interacted_browser_id = None
@@ -1206,7 +1506,9 @@ class HostBrowserSession:
     async def _ensure_content_helper(self, page: Any) -> None:
         await self._ensure_dom_helper(page)
         has_helper = await page.evaluate(
-            "() => Boolean(globalThis.__spaceBrowserPageContent__?.ready?.())"
+            "(digest) => Boolean(globalThis.__spaceBrowserPageContent__?.ready?.()) && "
+            "(!digest || globalThis.__a0ContentHelperDigest === digest)",
+            self._content_helper_sha256,
         )
         if has_helper:
             return
@@ -1215,30 +1517,23 @@ class HostBrowserSession:
                 "Host browser content helper source was not provided by Agent Zero Browser plugin."
             )
         await page.evaluate(self._content_helper_source)
+        await page.evaluate("(digest) => { globalThis.__a0ContentHelperDigest = digest }", self._content_helper_sha256)
 
     async def _ensure_dom_helper(self, page: Any) -> None:
         if self._dom_helper_source is None:
             return
-        await self._ensure_helper_source(
-            page,
-            self._dom_helper_source,
-            "() => Boolean(globalThis.__spaceBrowserDomHelper__?.captureDocument)",
+        ready = await page.evaluate(
+            "(digest) => Boolean(globalThis.__spaceBrowserDomHelper__?.captureDocument) && "
+            "globalThis.__a0DomHelperDigest === digest", self._dom_helper_sha256,
         )
+        if not ready:
+            if isinstance(page, CDPPage):
+                # Install in the existing documents of the requested tab as well as its main frame.
+                await page.install_in_frames(self._dom_helper_source)
+            else:
+                await page.evaluate(self._dom_helper_source)
+            await page.evaluate("(digest) => { globalThis.__a0DomHelperDigest = digest }", self._dom_helper_sha256)
 
-    async def _ensure_helper_source(self, page: Any, source: str, ready_script: str) -> None:
-        targets = [page]
-        frames = getattr(page, "frames", None)
-        if isinstance(frames, list) and frames:
-            targets = frames
-        for target in targets:
-            try:
-                has_helper = await target.evaluate(ready_script)
-            except Exception:
-                continue
-            if has_helper:
-                continue
-            with contextlib.suppress(Exception):
-                await target.evaluate(source)
 
 class ProfileLockedError(RuntimeError):
     def __init__(self, message: str, *, lock_state: ProfileLockState):

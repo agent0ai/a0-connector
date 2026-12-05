@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -11,6 +14,52 @@ from agent_zero_cli import __version__
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_markdown_loads_only_when_rendering_an_assistant_response() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from types import SimpleNamespace
+import agent_zero_cli.app
+from agent_zero_cli.rendering import render_connector_event
+
+assert 'rich.markdown' not in sys.modules
+panels = []
+log = SimpleNamespace(append_or_update=lambda seq, panel, **kwargs: panels.append(panel))
+assert render_connector_event(log, {
+    'event': 'assistant_message', 'sequence': 2, 'data': {'text': '**Hello**'},
+})
+from rich.markdown import Markdown
+assert isinstance(panels[0].renderable, Markdown)
+"""],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_windows_machine_stdio_preserves_exact_unicode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = "WINDOWS_✓_café_世界"
+    stdin_bytes = io.BytesIO((json.dumps({"value": value}, ensure_ascii=False) + "\n").encode())
+    stdout_bytes = io.BytesIO()
+    stdin = io.TextIOWrapper(stdin_bytes, encoding="cp1252")
+    stdout = io.TextIOWrapper(stdout_bytes, encoding="cp1252")
+    stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(__main__.sys, "stdin", stdin)
+    monkeypatch.setattr(__main__.sys, "stdout", stdout)
+    monkeypatch.setattr(__main__.sys, "stderr", stderr)
+
+    __main__._configure_windows_machine_stdio()
+
+    payload = json.loads(stdin.readline())
+    stdout.write(json.dumps(payload, ensure_ascii=False))
+    stdout.flush()
+    assert payload == {"value": value}
+    assert json.loads(stdout_bytes.getvalue().decode()) == {"value": value}
 
 
 def test_package_version_matches_cli_version() -> None:
@@ -140,6 +189,13 @@ def test_main_headless_routes_to_headless_launcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launched: list[dict[str, object]] = []
+    configured: list[bool] = []
+    monkeypatch.setattr(__main__.sys, "platform", "win32")
+    monkeypatch.setattr(
+        __main__,
+        "_configure_windows_machine_stdio",
+        lambda: configured.append(True),
+    )
     monkeypatch.setattr(__main__, "_run_headless", lambda **kwargs: launched.append(dict(kwargs)) or 0)
 
     exit_code = __main__.main(
@@ -160,6 +216,7 @@ def test_main_headless_routes_to_headless_launcher(
     )
 
     assert exit_code == 0
+    assert configured == [True]
     assert launched == [
         {
             "host": "http://agent.test:32080",
@@ -170,6 +227,58 @@ def test_main_headless_routes_to_headless_launcher(
             "print_prompt": "what is 2+2",
             "workspace": "/tmp/work",
             "discover_instances": False,
+            "launcher_tag": False,
+            "agent_profile": "",
+            "attachment_refs": [],
+        }
+    ]
+
+
+def test_main_launcher_tag_routes_safe_headless_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[dict[str, object]] = []
+    monkeypatch.setattr(__main__, "_run_headless", lambda **kwargs: launched.append(dict(kwargs)) or 0)
+
+    exit_code = __main__.main(
+        [
+            "headless",
+            "--host",
+            "http://agent.test:32080",
+            "--new-chat",
+            "--output",
+            "jsonl",
+            "--print",
+            "--workspace",
+            "/tmp/work",
+            "--no-docker-discovery",
+            "--launcher-tag",
+            "--agent-profile",
+            "developer",
+            "--attachment-ref",
+            "/a0/usr/uploads/a0-tag-window.png",
+            "--attachment-ref",
+            "/a0/usr/uploads/brief.pdf",
+        ]
+    )
+
+    assert exit_code == 0
+    assert launched == [
+        {
+            "host": "http://agent.test:32080",
+            "chat": "",
+            "chat_last": False,
+            "new_chat": True,
+            "output": "jsonl",
+            "print_prompt": "",
+            "workspace": "/tmp/work",
+            "discover_instances": False,
+            "launcher_tag": True,
+            "agent_profile": "developer",
+            "attachment_refs": [
+                "/a0/usr/uploads/a0-tag-window.png",
+                "/a0/usr/uploads/brief.pdf",
+            ],
         }
     ]
 

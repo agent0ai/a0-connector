@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import locale
 import os
+from pathlib import Path
 import re
 import signal
 import shlex
@@ -15,6 +17,8 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
+
+from agent_zero_cli.text_utils import coerce_bool
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1B(?:"
@@ -32,7 +36,7 @@ _TIMEOUT_KEYS = (
     "max_exec_timeout",
     "dialog_timeout",
 )
-_SUPPORTED_RUNTIMES = ("terminal", "python", "nodejs", "output", "reset", "input")
+_SUPPORTED_RUNTIMES = ("terminal", "python", "nodejs", "output", "reset")
 
 _DEFAULT_CODE_EXEC_TIMEOUTS = {
     "first_output_timeout": 30,
@@ -96,6 +100,7 @@ _RESET_MESSAGE = "Terminal session has been reset."
 _PYTHON_CODE_ENV = "A0_PY_CODE"
 _NODE_CODE_ENV = "A0_NODE_CODE"
 _MARKER_PREFIX = "__A0_DONE__"
+EXEC_OUTPUT_MAX_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -144,16 +149,6 @@ def _merge_timeout_group(defaults: dict[str, int], raw: Any) -> dict[str, int]:
         except (TypeError, ValueError):
             continue
     return result
-
-
-def _coerce_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    return False
 
 
 def _default_exec_config() -> _ExecConfig:
@@ -501,10 +496,12 @@ class LocalShellSession:
             )
             return marker_pattern, wrapped
 
+        # Parse the entire group before execution so child stdin cannot consume bookkeeping.
         wrapped = (
-            f"{body}\n"
+            f"{{\n{body}\n"
             "__a0_exit=$?\n"
             f"printf '\\n{marker}:%s\\n' \"$__a0_exit\"\n"
+            "}\n"
         )
         return marker_pattern, wrapped
 
@@ -558,7 +555,7 @@ class RemoteExecManager:
         self.allow_writes = allow_writes
         self.poll_interval = poll_interval
         self._exec_config = _default_exec_config()
-        self._sessions: dict[int, _SessionState] = {}
+        self._sessions: dict[tuple[str, int], _SessionState] = {}
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
@@ -567,7 +564,7 @@ class RemoteExecManager:
         self.allow_writes = enabled
 
     def _runtime_requires_write_access(self, runtime: str) -> bool:
-        return runtime in {"terminal", "python", "nodejs", "input"}
+        return runtime in {"terminal", "python", "nodejs"}
 
     def set_exec_config(self, payload: dict[str, Any] | None) -> None:
         self._exec_config = _normalize_exec_config(payload)
@@ -599,10 +596,7 @@ class RemoteExecManager:
             return {
                 "op_id": op_id,
                 "ok": False,
-                "error": (
-                    "runtime must be one of: terminal, python, nodejs, output, reset, "
-                    "input (deprecated alias)"
-                ),
+                "error": "runtime must be one of: terminal, python, nodejs, output, reset",
             }
 
         if self._runtime_requires_write_access(runtime) and not self.allow_writes:
@@ -616,17 +610,26 @@ class RemoteExecManager:
                 "ok": False,
                 "error": "session must be an integer",
             }
-        reset_requested = _coerce_bool(data.get("reset"))
+        reset_requested = coerce_bool(data.get("reset"))
+        allow_running = coerce_bool(data.get("allow_running"))
+        context_id = data.get("context_id")
+        if context_id is None:
+            context_id = ""
+        if not isinstance(context_id, str) or len(context_id) > 256:
+            return {"op_id": op_id, "ok": False, "error": "context_id must be a string up to 256 characters"}
+        context_id = context_id.strip()
 
         try:
             if runtime == "terminal":
                 code = data.get("code")
-                if code is None or not str(code).strip():
+                if code is None or (not allow_running and not str(code).strip()):
                     raise ValueError("code is required for runtime=terminal")
                 result = await self.execute_terminal(
                     session=session,
+                    context_id=context_id,
                     command=str(code),
                     reset=reset_requested,
+                    allow_running=allow_running,
                     timeouts=self._timeouts_for_runtime(runtime, data),
                 )
             elif runtime == "python":
@@ -635,6 +638,7 @@ class RemoteExecManager:
                     raise ValueError("code is required for runtime=python")
                 result = await self.execute_python(
                     session=session,
+                    context_id=context_id,
                     code=str(code),
                     reset=reset_requested,
                     timeouts=self._timeouts_for_runtime(runtime, data),
@@ -645,61 +649,109 @@ class RemoteExecManager:
                     raise ValueError("code is required for runtime=nodejs")
                 result = await self.execute_nodejs(
                     session=session,
+                    context_id=context_id,
                     code=str(code),
                     reset=reset_requested,
-                    timeouts=self._timeouts_for_runtime(runtime, data),
-                )
-            elif runtime == "input":
-                keyboard = data.get("keyboard")
-                if keyboard is None:
-                    keyboard = data.get("code")
-                if keyboard is None:
-                    raise ValueError("keyboard is required for runtime=input")
-                result = await self.send_input(
-                    session=session,
-                    keyboard=str(keyboard),
                     timeouts=self._timeouts_for_runtime(runtime, data),
                 )
             elif runtime == "output":
                 result = await self.collect_output(
                     session=session,
+                    context_id=context_id,
                     timeouts=self._timeouts_for_runtime(runtime, data),
                 )
             else:
                 result = await self.reset_session(
                     session=session,
+                    context_id=context_id,
                     reason=str(data.get("reason") or ""),
                 )
         except Exception as exc:
             return {"op_id": op_id, "ok": False, "error": str(exc)}
 
+        try:
+            result = self._bound_exec_output(result, session=session)
+        except Exception as exc:
+            return {
+                "op_id": op_id,
+                "ok": False,
+                "error": f"Could not spill oversized execution output: {exc}",
+            }
         return {"op_id": op_id, "ok": True, "result": result}
+
+    def _bound_exec_output(
+        self,
+        result: dict[str, Any],
+        *,
+        session: int,
+    ) -> dict[str, Any]:
+        output = str(result.get("output") or "")
+        encoded = output.encode("utf-8")
+        if len(encoded) <= EXEC_OUTPUT_MAX_BYTES:
+            return result
+
+        output_path = Path(self.cwd) / (
+            f"a0-exec-output-{session}-{uuid.uuid4().hex[:12]}.log"
+        )
+        temp_path = output_path.with_name(f".{output_path.name}.partial-{uuid.uuid4().hex}")
+        try:
+            with temp_path.open("xb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, output_path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temp_path.unlink()
+
+        notice = (
+            f"[Output truncated to the final bytes. Full output: {output_path}]\n"
+        )
+        budget = EXEC_OUTPUT_MAX_BYTES - len(notice.encode("utf-8"))
+        tail = encoded[-budget:].decode("utf-8", errors="ignore")
+        bounded = dict(result)
+        bounded.update(
+            {
+                "output": notice + tail,
+                "output_truncated": True,
+                "output_total_bytes": len(encoded),
+                "output_file": str(output_path),
+                "output_sha256": hashlib.sha256(encoded).hexdigest(),
+            }
+        )
+        return bounded
 
     async def execute_terminal(
         self,
         *,
         session: int,
+        context_id: str = "",
         command: str,
         reset: bool = False,
+        allow_running: bool = False,
         timeouts: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         return await self._run_shell_command(
             session=session,
+            context_id=context_id,
             command=command,
             timeouts=timeouts or self._exec_config.code_exec_timeouts,
             reset=reset,
+            allow_running=allow_running,
         )
 
     async def execute_python(
         self,
         *,
         session: int,
+        context_id: str = "",
         code: str,
         reset: bool = False,
         timeouts: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         return await self._run_shell_command(
             session=session,
+            context_id=context_id,
             command=_build_python_command(code),
             timeouts=timeouts or self._exec_config.code_exec_timeouts,
             reset=reset,
@@ -709,54 +761,35 @@ class RemoteExecManager:
         self,
         *,
         session: int,
+        context_id: str = "",
         code: str,
         reset: bool = False,
         timeouts: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         return await self._run_shell_command(
             session=session,
+            context_id=context_id,
             command=_build_node_command(code),
             timeouts=timeouts or self._exec_config.code_exec_timeouts,
             reset=reset,
-        )
-
-    async def send_input(
-        self,
-        *,
-        session: int,
-        keyboard: str,
-        timeouts: dict[str, int] | None = None,
-    ) -> dict[str, Any]:
-        if session not in self._sessions or not self._sessions[session].running:
-            raise ValueError(
-                f"Session {session} is not awaiting input. runtime=input is a deprecated "
-                "compatibility alias for sending a line into a running shell session."
-            )
-
-        state = self._sessions[session]
-        await state.shell.reset_output()
-        await state.shell.send_input(keyboard.rstrip("\n"))
-        state.running = True
-        return await self._get_terminal_output(
-            session=session,
-            timeouts=timeouts or self._exec_config.code_exec_timeouts,
-            reset_full_output=False,
         )
 
     async def collect_output(
         self,
         *,
         session: int,
+        context_id: str = "",
         timeouts: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         return await self._get_terminal_output(
             session=session,
+            context_id=context_id,
             timeouts=timeouts or self._exec_config.output_timeouts,
             reset_full_output=False,
         )
 
-    async def reset_session(self, *, session: int, reason: str = "") -> dict[str, Any]:
-        await self._ensure_session(session, reset=True)
+    async def reset_session(self, *, session: int, context_id: str = "", reason: str = "") -> dict[str, Any]:
+        await self._ensure_session(session, context_id=context_id, reset=True)
         message = _RESET_MESSAGE
         if reason.strip():
             message = f"{message} Reason: {reason.strip()}."
@@ -773,29 +806,41 @@ class RemoteExecManager:
         self,
         *,
         session: int,
+        context_id: str = "",
         command: str,
         timeouts: dict[str, int],
         reset: bool = False,
+        allow_running: bool = False,
     ) -> dict[str, Any]:
-        state = await self._ensure_session(session, reset=reset)
-        if response := await self._handle_running_session(session=session):
-            return response
+        state = await self._ensure_session(session, context_id=context_id, reset=reset)
+        if not allow_running:
+            if response := await self._handle_running_session(session=session, context_id=context_id):
+                return response
 
-        await state.shell.send_command(command)
+        if allow_running and state.running:
+            if "\n" in command:
+                opener = ". {" if os.name == "nt" else "{"
+                command = f"{opener}\n{command.rstrip()}\n}}"
+            await state.shell.reset_output()
+            await state.shell.send_input(command)
+        else:
+            await state.shell.send_command(command)
         state.running = True
         return await self._get_terminal_output(
             session=session,
+            context_id=context_id,
             timeouts=timeouts,
             reset_full_output=False,
         )
 
-    async def _ensure_session(self, session: int, *, reset: bool = False) -> _SessionState:
+    async def _ensure_session(self, session: int, *, context_id: str = "", reset: bool = False) -> _SessionState:
+        key = (context_id, session)
         if reset:
-            existing = self._sessions.pop(session, None)
+            existing = self._sessions.pop(key, None)
             if existing is not None:
                 await existing.shell.close()
 
-        existing = self._sessions.get(session)
+        existing = self._sessions.get(key)
         if existing is not None and existing.shell.is_alive:
             return existing
         if existing is not None:
@@ -804,11 +849,11 @@ class RemoteExecManager:
         shell = self._create_shell_session()
         await shell.connect()
         state = _SessionState(shell=shell, running=False)
-        self._sessions[session] = state
+        self._sessions[key] = state
         return state
 
-    async def _handle_running_session(self, *, session: int) -> dict[str, Any] | None:
-        state = self._sessions.get(session)
+    async def _handle_running_session(self, *, session: int, context_id: str = "") -> dict[str, Any] | None:
+        state = self._sessions.get((context_id, session))
         if state is None or not state.running:
             return None
 
@@ -833,10 +878,11 @@ class RemoteExecManager:
         self,
         *,
         session: int,
+        context_id: str = "",
         timeouts: dict[str, int],
         reset_full_output: bool,
     ) -> dict[str, Any]:
-        state = await self._ensure_session(session)
+        state = await self._ensure_session(session, context_id=context_id)
 
         start_time = time.monotonic()
         last_output_time = start_time
@@ -957,11 +1003,8 @@ class RemoteExecManager:
         if not lines:
             return ""
 
-        last_line = lines[-1].strip()
-        for pattern in patterns:
-            if pattern.search(last_line):
-                lines = lines[:-1]
-                break
+        if self._detect_prompt(lines[-1], patterns):
+            lines = lines[:-1]
         return "\n".join(lines).strip()
 
 
