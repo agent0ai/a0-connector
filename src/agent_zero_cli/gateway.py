@@ -20,7 +20,7 @@ from agent_zero_cli.client import DEFAULT_HOST
 from agent_zero_cli.computer_use import ComputerUseManager
 from agent_zero_cli.config import CLIConfig
 from agent_zero_cli.host_browser_manager import HostBrowserManager
-from agent_zero_cli.profile_commands import profile_menu_state_from_settings
+from agent_zero_cli.profile_options import profile_menu_state_from_settings
 from agent_zero_cli.session import ConnectorSession, SessionError
 
 

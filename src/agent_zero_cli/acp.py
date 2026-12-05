@@ -26,6 +26,8 @@ from acp.schema import (
     NewSessionResponse,
     PromptCapabilities,
     PromptResponse,
+    SessionConfigOptionSelect,
+    SessionConfigSelectOption,
     ResumeSessionResponse,
     SessionCapabilities,
     SessionCloseCapabilities,
@@ -45,10 +47,14 @@ from agent_zero_cli.attachments import AttachmentUpload
 from agent_zero_cli.client import A0Client, A0ProtocolError, DEFAULT_HOST
 from agent_zero_cli.config import CLIConfig, load_config
 from agent_zero_cli.instance_discovery import discover_local_instances
+from agent_zero_cli.profile_options import profile_menu_state_from_settings
 from agent_zero_cli.session import ConnectorSession, SessionError, SessionObserver
 
 
 logger = logging.getLogger(__name__)
+_MODE_OPTION = "mode"
+_PROFILE_OPTION = "agent_profile"
+_PROFILE_META = "a0.agent_profile"
 _MODE_PROMPTS = {
     "default": ("Default", "Use the normal Agent Zero behavior."),
     "plan": ("Plan", "Prefer planning and analysis before changing files."),
@@ -72,6 +78,7 @@ class _SessionState:
     connector: ConnectorSession
     config: dict[str, Any]
     replay_history: bool = False
+    mode: str = "default"
     final_text: str = ""
     failure: str = ""
     cancelled: bool = False
@@ -142,14 +149,18 @@ class AgentZeroACPAgent:
         self,
         cwd: str,
         additional_directories: list[str] | None = None,
-        **_: Any,
+        **meta: Any,
     ) -> NewSessionResponse:
         state = await self._connect_state(cwd)
         client = _require_client(state)
-        profile = str(state.config.get("agent_profile") or "").strip() or None
+        profile = str(meta.get(_PROFILE_META) or state.config.get("agent_profile") or "").strip() or None
         context_id = await client.create_chat(agent_profile=profile)
         await self._activate(state, context_id, cwd, additional_directories)
-        return NewSessionResponse(session_id=context_id, modes=_modes("default"))
+        return NewSessionResponse(
+            session_id=context_id,
+            modes=_modes("default"),
+            config_options=await _config_options(state, context_id),
+        )
 
     async def load_session(
         self,
@@ -164,7 +175,10 @@ class AgentZeroACPAgent:
         except Exception:
             await state.connector.close()
             return None
-        return LoadSessionResponse(modes=_modes(mode))
+        return LoadSessionResponse(
+            modes=_modes(mode),
+            config_options=await _config_options(state, session_id),
+        )
 
     async def resume_session(
         self,
@@ -175,7 +189,10 @@ class AgentZeroACPAgent:
     ) -> ResumeSessionResponse:
         state = await self._connect_state(cwd)
         mode = await self._activate(state, session_id, cwd, additional_directories, replay=True)
-        return ResumeSessionResponse(modes=_modes(mode))
+        return ResumeSessionResponse(
+            modes=_modes(mode),
+            config_options=await _config_options(state, session_id),
+        )
 
     async def fork_session(
         self,
@@ -199,7 +216,11 @@ class AgentZeroACPAgent:
             return ForkSessionResponse(session_id="")
         state = await self._connect_state(cwd)
         mode = await self._activate(state, fork_id, cwd, additional_directories, replay=True)
-        return ForkSessionResponse(session_id=fork_id, modes=_modes(mode))
+        return ForkSessionResponse(
+            session_id=fork_id,
+            modes=_modes(mode),
+            config_options=await _config_options(state, fork_id),
+        )
 
     async def list_sessions(self, cwd: str | None = None, **_: Any) -> ListSessionsResponse:
         try:
@@ -267,12 +288,10 @@ class AgentZeroACPAgent:
         state = self._sessions.get(session_id)
         if state is None:
             return None
-        mode = mode_id if mode_id in _MODE_PROMPTS else "default"
         try:
-            await _require_client(state).acp_session("set_mode", context_id=session_id, mode=mode)
+            await self._set_mode(state, session_id, mode_id)
         except A0ProtocolError:
             return None
-        await self._send_update(session_id, CurrentModeUpdate(session_update="current_mode_update", current_mode_id=mode))
         return SetSessionModeResponse()
 
     async def set_session_model(self, model_id: str, session_id: str, **_: Any) -> SetSessionModelResponse | None:
@@ -294,14 +313,22 @@ class AgentZeroACPAgent:
     ) -> SetSessionConfigOptionResponse | None:
         state = self._sessions.get(session_id)
         if state is None:
-            return None
-        try:
-            await _require_client(state).acp_session(
-                "set_config_option", context_id=session_id, config_id=config_id, value=value
-            )
-        except A0ProtocolError:
-            return None
-        return SetSessionConfigOptionResponse(config_options=[])
+            raise acp.RequestError.resource_not_found(session_id)
+        if config_id not in {_MODE_OPTION, _PROFILE_OPTION} or not isinstance(value, str):
+            raise acp.RequestError.invalid_params({"config_id": config_id})
+        if config_id == _MODE_OPTION:
+            await self._set_mode(state, session_id, value)
+        else:
+            response = await _require_client(state).set_agent_profile(session_id, value)
+            if not response.get("ok"):
+                raise acp.RequestError.invalid_params({"message": str(response.get("message") or "Unknown agent profile")})
+        return SetSessionConfigOptionResponse(config_options=await _config_options(state, session_id))
+
+    async def _set_mode(self, state: _SessionState, session_id: str, mode_id: str) -> None:
+        mode = mode_id if mode_id in _MODE_PROMPTS else "default"
+        await _require_client(state).acp_session("set_mode", context_id=session_id, mode=mode)
+        state.mode = mode
+        await self._send_update(session_id, CurrentModeUpdate(session_update="current_mode_update", current_mode_id=mode))
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         del params
@@ -367,6 +394,7 @@ class AgentZeroACPAgent:
         except A0ProtocolError:
             logger.info("Using compatibility ACP session without the built-in _a0_acp endpoint")
         state.replay_history = replay
+        state.mode = mode
         self._sessions[session_id] = state
         try:
             await state.connector.switch_context(session_id, has_messages_hint=replay)
@@ -460,6 +488,45 @@ async def _acp_config(client: A0Client) -> dict[str, Any]:
         return {}
     config = response.get("config") if isinstance(response, dict) else {}
     return dict(config) if isinstance(config, dict) else {}
+
+
+async def _config_options(state: _SessionState, session_id: str) -> list[SessionConfigOptionSelect]:
+    options = [
+        SessionConfigOptionSelect(
+            type="select",
+            id=_MODE_OPTION,
+            name="Mode",
+            category="mode",
+            current_value=state.mode,
+            options=[
+                SessionConfigSelectOption(value=mode, name=label, description=description)
+                for mode, (label, description) in _MODE_PROMPTS.items()
+            ],
+        )
+    ]
+    client = _require_client(state)
+    try:
+        chat = await client.get_chat(session_id)
+        current, profiles = profile_menu_state_from_settings(
+            await client.get_settings(),
+            current_profile=str(chat.get("agent_profile") or ""),
+        )
+    except Exception:
+        logger.debug("Could not load Agent Zero profiles", exc_info=True)
+        return options
+    keys = [profile["key"] for profile in profiles]
+    if keys:
+        options.append(
+            SessionConfigOptionSelect(
+                type="select",
+                id=_PROFILE_OPTION,
+                name="Agent profile",
+                description="The Agent Zero profile that answers in this session.",
+                current_value=current if current in keys else keys[0],
+                options=[SessionConfigSelectOption(value=profile["key"], name=profile["label"]) for profile in profiles],
+            )
+        )
+    return options
 
 
 def _modes(current: str) -> SessionModeState:
