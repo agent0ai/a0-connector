@@ -40,7 +40,7 @@ class CLIConfig:
     last_context_id: str = ""
     last_context_host: str = ""
     default_context_id: str = ""
-    remote_exec_enabled: bool = False
+    remote_exec_enabled: bool = True
     remember_host: bool = False
     computer_use_enabled: bool = False
     computer_use_trust_mode: str = _DEFAULT_COMPUTER_USE_TRUST_MODE
@@ -393,11 +393,11 @@ def load_config() -> CLIConfig:
                 _A0_REMOTE_EXEC_KEY,
                 dotenv.get(
                     _REMOTE_EXEC_ENABLED_KEY,
-                    dotenv.get(_A0_REMOTE_EXEC_KEY, "0"),
+                    dotenv.get(_A0_REMOTE_EXEC_KEY, "1"),
                 ),
             ),
         ),
-        default=False,
+        default=True,
     )
     remember_host = coerce_bool(
         os.environ.get(_REMEMBER_HOST_KEY, dotenv.get(_REMEMBER_HOST_KEY, "0")),
