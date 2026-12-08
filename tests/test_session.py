@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from agent_zero_cli.client import A0TransportUnavailableError
 from agent_zero_cli.config import CLIConfig
 from agent_zero_cli.session import ConnectorSession, SessionError
 
@@ -449,32 +450,78 @@ async def test_tools_only_gateway_connects_without_creating_or_subscribing_to_ch
     assert computer.closed >= 1
 
 
-async def test_tools_only_gateway_reconnects_without_context(
+async def test_gateway_reconnects_after_a_slow_restart_without_replacing_computer_use(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("agent_zero_cli.session._RECOVERY_DELAYS_SECONDS", (0.0,))
+    monkeypatch.setattr("agent_zero_cli.session.RECOVERY_STEADY_DELAY_SECONDS", 0.0)
+    computer = FakeComputerUse()
     session = ConnectorSession(
         CLIConfig(),
         Observer(),
         workspace=tmp_path,
         client_factory=GatewayFakeClient,
         tools_only=True,
-        gateway={"id": "launcher-test", "scopes": {"files": True}},
+        gateway={"id": "launcher-test", "scopes": {"files": True, "computer_use": True}},
+        computer_use_manager=computer,
     )
     await session.connect("http://agent.test")
     client = FakeClient.instances[-1]
     client.connected = False
+    reconnect = client.connect_websocket
+    attempts = 0
+    closed_before_restart = computer.closed
+
+    async def restart_then_connect() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise A0TransportUnavailableError("Instance restarting")
+        await reconnect()
+
+    monkeypatch.setattr(client, "connect_websocket", restart_then_connect)
 
     session._handle_disconnect()
     assert session._recovery_task is not None
     await session._recovery_task
 
     assert session.connected is True
+    assert attempts == 3
+    assert computer.closed == closed_before_restart
+    assert client.hello_calls[-1]["gateway"]["scopes"]["computer_use"] is True
     assert session.context_id == ""
     assert client.subscribe_calls == []
     assert len(client.hello_calls) >= 3
     await session.close()
+
+
+async def test_closing_gateway_during_slow_restart_cancels_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_zero_cli.session._RECOVERY_DELAYS_SECONDS", (0.0,))
+    session = ConnectorSession(
+        CLIConfig(), Observer(), workspace=tmp_path, client_factory=GatewayFakeClient,
+        tools_only=True, gateway={"id": "launcher-test"},
+    )
+    await session.connect("http://agent.test")
+    client = FakeClient.instances[-1]
+    client.connected = False
+    outage = asyncio.Event()
+
+    async def unavailable() -> None:
+        outage.set()
+        raise A0TransportUnavailableError("Instance restarting")
+
+    monkeypatch.setattr(client, "connect_websocket", unavailable)
+    session._handle_disconnect()
+    recovery = session._recovery_task
+    assert recovery is not None
+    await asyncio.wait_for(outage.wait(), 2)
+    await session.close()
+    with pytest.raises(asyncio.CancelledError):
+        await recovery
+    assert session.client is None
 
 
 @pytest.mark.parametrize("reconnect", [False, True])

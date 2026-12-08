@@ -38,6 +38,7 @@
 ## Work Guidance
 
 - Add focused regression tests near the behavior changed.
+- Gateway recovery tests exercise an Instance outage beyond the initial retry window with Computer Use enabled, and distinguish temporary transport failures from access and protocol errors.
 - Preview tests must assert forced half-cell mode and usable explicit widget construction, while native TGP/Sixel visual acceptance remains a separately recorded capable-terminal check.
 - Keep test names behavior-oriented.
 - Mark tests for platform-only modules so a full suite on another supported OS skips them before importing unavailable platform internals.

@@ -37,6 +37,7 @@ WS_HANDLER = "plugins/_a0_connector/ws_connector"
 
 # Bounded fast retries before the steady reconnect cadence takes over.
 RECOVERY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
+RECOVERY_STEADY_DELAY_SECONDS = 30.0
 
 _EVENT_HELLO = "connector_hello"
 _EVENT_SUBSCRIBE = "connector_subscribe_context"
@@ -193,6 +194,10 @@ class A0ConnectorPluginMissingError(RuntimeError):
 
 class A0WebSocketConnectionError(RuntimeError):
     """WebSocket/Socket.IO connection failed with a user-facing message."""
+
+
+class A0TransportUnavailableError(A0WebSocketConnectionError):
+    """The Instance is temporarily unreachable before the Socket.IO handshake."""
 
 
 def _container_reference_path(root: str, directory: str = "") -> str:
@@ -687,8 +692,10 @@ class A0Client:
                 params=_SOCKET_IO_PROBE_QUERY,
                 headers=self._ws_headers(),
             )
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            raise A0WebSocketConnectionError(
+        except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+            if any(marker in str(exc).lower() for marker in _TLS_CERTIFICATE_ERROR_MARKERS):
+                raise A0WebSocketConnectionError(str(exc)) from exc
+            raise A0TransportUnavailableError(
                 "Socket.IO transport probe failed: could not reach "
                 f"{probe_url}?transport=polling&EIO=4. Ensure Agent Zero is running and any "
                 "reverse proxy forwards /socket.io unchanged (not just /api/plugins/)."
@@ -700,7 +707,11 @@ class A0Client:
             ) from exc
 
         if response.status_code != 200:
-            raise A0WebSocketConnectionError(
+            error_type = (
+                A0TransportUnavailableError if response.status_code in {502, 503, 504}
+                else A0WebSocketConnectionError
+            )
+            raise error_type(
                 "Socket.IO transport probe failed: "
                 f"GET {probe_url}?transport=polling&EIO=4 returned HTTP {response.status_code}. "
                 "Ensure Agent Zero is running and any reverse proxy forwards /socket.io unchanged "

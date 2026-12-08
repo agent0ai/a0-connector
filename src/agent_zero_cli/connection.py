@@ -9,6 +9,7 @@ from agent_zero_cli.client import (
     A0ConnectorPluginMissingError,
     DEFAULT_HOST,
     RECOVERY_DELAYS_SECONDS,
+    RECOVERY_STEADY_DELAY_SECONDS as _RECOVERY_STEADY_DELAY_SECONDS,
     normalize_host,
 )
 from agent_zero_cli.config import delete_env, save_env, save_remember_host
@@ -26,11 +27,6 @@ if TYPE_CHECKING:
 
 # Module alias kept for tests that patch the bounded retry ramp per connection.
 _RECOVERY_DELAYS_SECONDS = RECOVERY_DELAYS_SECONDS
-# After the initial fast retries, keep retrying at a steady cadence forever.
-# A container restart or long server outage used to exhaust the 5 bounded
-# attempts (~38s) and leave the CLI permanently disconnected until manual
-# intervention, which also stranded remote execution server-side.
-_RECOVERY_STEADY_DELAY_SECONDS = 30.0
 
 
 def _environment_login_credentials() -> tuple[str, str]:

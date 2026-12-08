@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from itertools import chain, repeat
 from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Protocol
@@ -9,8 +10,10 @@ from typing import Any, Callable, Protocol
 from agent_zero_cli.client import (
     A0Client,
     A0ConnectorPluginMissingError,
+    A0TransportUnavailableError,
     normalize_host,
     RECOVERY_DELAYS_SECONDS,
+    RECOVERY_STEADY_DELAY_SECONDS,
 )
 from agent_zero_cli.config import CLIConfig, save_last_context
 from agent_zero_cli.computer_use import ComputerUseManager
@@ -1048,7 +1051,8 @@ class ConnectorSession:
 
         try:
             self._stop_remote_tree_publisher()
-            for attempt, delay in enumerate(_RECOVERY_DELAYS_SECONDS, start=1):
+            delays = chain(_RECOVERY_DELAYS_SECONDS, repeat(RECOVERY_STEADY_DELAY_SECONDS))
+            for attempt, delay in enumerate(delays, start=1):
                 self._stage(
                     "connecting",
                     "Connection lost; reconnecting...",
@@ -1078,7 +1082,9 @@ class ConnectorSession:
                     raise
                 except Exception as exc:
                     last_error = str(exc).strip() or exc.__class__.__name__
-                    if attempt == len(_RECOVERY_DELAYS_SECONDS):
+                    if attempt >= len(_RECOVERY_DELAYS_SECONDS) and not (
+                        self.gateway_enabled and isinstance(exc, A0TransportUnavailableError)
+                    ):
                         self._stage("error", "Connection lost", last_error)
                         self.agent_active = False
                         self.observer.on_disconnect()
@@ -1095,7 +1101,8 @@ class ConnectorSession:
                 self._notify_gateway_state_change()
                 return
         finally:
-            self._recovery_task = None
+            if self._recovery_task is asyncio.current_task():
+                self._recovery_task = None
 
     async def _remote_tree_publish_loop(self) -> None:
         try:

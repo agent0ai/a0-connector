@@ -24,6 +24,7 @@ from agent_zero_cli.client import (
     A0Client,
     A0ConnectorPluginMissingError,
     A0ProtocolError,
+    A0TransportUnavailableError,
     A0WebSocketConnectionError,
     TRANSFER_PROTOCOL_VERSION,
     _bulk_transfer_timeout,
@@ -1248,6 +1249,25 @@ async def test_zero_and_one_byte_messages_keep_socket_usable(size: int) -> None:
 
     assert len(client.sio.call_calls) == 1
     assert client.sio.disconnect_calls == 0
+
+
+@pytest.mark.parametrize("reply, temporary", [
+    (httpx.ConnectError("Connection refused"), True),
+    (httpx.ReadError("Connection reset"), True),
+    (FakeResponse(status_code=503), True),
+    (FakeResponse(status_code=403), False),
+    (httpx.ConnectError("certificate verify failed"), False),
+])
+async def test_socket_probe_identifies_temporary_outages(
+    reply: Exception | FakeResponse, temporary: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = A0Client("http://agent.test")
+    async with client.http:
+        get = AsyncMock(side_effect=reply) if isinstance(reply, Exception) else AsyncMock(return_value=reply)
+        monkeypatch.setattr(client.http, "get", get)
+        with pytest.raises(A0WebSocketConnectionError) as error:
+            await client.connect_websocket()
+        assert isinstance(error.value, A0TransportUnavailableError) is temporary
 
 
 async def test_connect_websocket_reports_blank_namespace_rejection_after_probe() -> None:
