@@ -85,6 +85,6 @@ def connector_version_warning(
         return ""
     return (
         f"Agent Zero {server_label} is newer than a0 CLI {client_version}. "
-        "Run `a0 update` after exiting; connector features may misbehave until "
+        "Run `a0cli update` after exiting; connector features may misbehave until "
         "the CLI is updated."
     )

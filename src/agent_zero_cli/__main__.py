@@ -18,7 +18,7 @@ def _configure_windows_machine_stdio() -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="a0",
+        prog="a0cli",
         description="Terminal chat interface for Agent Zero.",
         epilog=(
             "Connection defaults resolve from --host, then AGENT_ZERO_HOST, then "

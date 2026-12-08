@@ -203,6 +203,12 @@ try {
 
 $toolDir = Join-Path ((& uv tool dir).Trim()) "a0"
 Assert-NoRunningA0ToolProcesses $toolDir
+$legacyLauncher = Join-Path $toolDir "Scripts\a0.exe"
+$shorthand = Join-Path $toolBin "a0.exe"
+if ((Test-Path -LiteralPath $legacyLauncher) -and (Test-Path -LiteralPath $shorthand) -and
+    (Get-FileHash -LiteralPath $legacyLauncher).Hash -ne (Get-FileHash -LiteralPath $shorthand).Hash) {
+    throw "Move $shorthand to another directory on PATH before upgrading. The old CLI installation still claims that path."
+}
 
 $lockTempDir = Join-Path ([IO.Path]::GetTempPath()) ("a0-install-locks-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $lockTempDir | Out-Null
@@ -211,7 +217,7 @@ try {
     $runtimeConstraints = Resolve-ConstraintFile $constraintSpecs.Runtime "a0-runtime.txt" $lockTempDir
     $buildConstraints = Resolve-ConstraintFile $constraintSpecs.Build "a0-build.txt" $lockTempDir
 
-    $installArgs = @("tool", "install", "--force", "--python", $PythonSpec, "--managed-python", "--upgrade-package", "a0")
+    $installArgs = @("tool", "install", "--reinstall", "--python", $PythonSpec, "--managed-python", "--upgrade-package", "a0")
     if ($runtimeConstraints) {
         $installArgs += @("--constraints", $runtimeConstraints)
     }
@@ -231,21 +237,25 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "uv tool install failed for package spec: $($Target.PackageSpec)"
     }
+    if (-not (Get-Command a0 -ErrorAction SilentlyContinue)) {
+        & (Join-Path $toolDir "Scripts\python.exe") -Im agent_zero_cli.install_alias $toolBin
+        if ($LASTEXITCODE -ne 0) { throw "Could not register the a0 shorthand." }
+    }
 } finally {
     Remove-Item -LiteralPath $lockTempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ""
-Write-Host "a0 is installed."
+Write-Host "A0 CLI is installed."
 Write-Host ""
 Write-Host "Run:"
-Write-Host "  a0"
+Write-Host "  a0cli"
 Write-Host ""
 Write-Host "Managed Python:"
 Write-Host "  $PythonSpec"
 Write-Host ""
 if ($toolBin) {
-    Write-Host "If 'a0' is not available in your current shell yet, open a new terminal."
+    Write-Host "If 'a0cli' is not available in your current shell yet, open a new terminal."
     Write-Host "uv installs tool executables in:"
     Write-Host "  $toolBin"
 }

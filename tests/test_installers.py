@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,39 @@ def test_package_keeps_python_floor_at_311() -> None:
     assert '{ name = "agent0ai" }' in pyproject
 
 
+@pytest.mark.parametrize("first_owner", ["cli", "lite-in-bin", "lite-on-path"])
+def test_install_claims_only_available_shorthand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_owner: str,
+) -> None:
+    from agent_zero_cli.install_alias import register_alias
+
+    scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
+    assert scripts == {"a0cli": "agent_zero_cli.__main__:main"}
+    bin_dir = tmp_path / "uv bin"
+    lite_bin = tmp_path / "lite bin"
+    bin_dir.mkdir()
+    lite_bin.mkdir()
+    monkeypatch.setenv("PATH", str(lite_bin))
+    ext = ".exe" if os.name == "nt" else ""
+    canonical = bin_dir / f"a0cli{ext}"
+    canonical.write_bytes(b"cli")
+    canonical.chmod(0o755)
+    alias = bin_dir / f"a0{ext}"
+    existing = (lite_bin if first_owner == "lite-on-path" else bin_dir) / f"a0{ext}"
+    if first_owner != "cli":
+        existing.write_bytes(b"lite")
+        existing.chmod(0o755)
+
+    register_alias(bin_dir)
+    register_alias(bin_dir)
+
+    if first_owner == "cli":
+        assert alias.samefile(canonical)
+    else:
+        assert existing.read_bytes() == b"lite"
+        assert alias.exists() == (first_owner == "lite-in-bin")
+
+
 def test_unix_installer_pins_managed_python() -> None:
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     assert "--no-python-downloads" not in installer
@@ -31,7 +65,7 @@ def test_unix_installer_pins_managed_python() -> None:
     assert "constraints/a0-build.txt" in installer
     assert 'archive/refs/tags/$RELEASE_TAG.zip' in installer
     assert 'PYTHON_SPEC="${A0_PYTHON_SPEC:-3.12}"' in installer
-    assert "--force" in installer
+    assert "--reinstall" in installer
     assert '--upgrade-package a0' in installer
     assert "wl-clipboard" in installer
     assert "xclip" in installer
@@ -50,6 +84,35 @@ def test_unix_installer_is_sh_compatible() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX installer")
+def test_unix_installer_preserves_replaced_legacy_entry_point(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    legacy = tmp_path / "tools/a0/bin/a0"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("old CLI")
+    bin_dir.mkdir()
+    existing = bin_dir / "a0"
+    existing.write_text("owned by Lite")
+    uv = bin_dir / "uv"
+    uv.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  "tool dir --bin") echo "$UV_TOOL_BIN_DIR";;\n'
+        '  "tool dir") echo "$UV_TOOL_DIR";;\n'
+        '  *) exit 99;;\nesac\n'
+    )
+    uv.chmod(0o755)
+    result = subprocess.run(
+        ["sh", str(ROOT / "install.sh")], capture_output=True, text=True,
+        env=dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", UV_TOOL_BIN_DIR=str(bin_dir),
+                 UV_TOOL_DIR=str(tmp_path / "tools"), A0_PACKAGE_SPEC=str(ROOT),
+                 A0_RUNTIME_CONSTRAINTS=str(ROOT / "constraints/a0-runtime.txt"),
+                 A0_BUILD_CONSTRAINTS=str(ROOT / "constraints/a0-build.txt")),
+    )
+    assert result.returncode == 1
+    assert "still claims that path" in result.stderr
+    assert existing.read_text() == "owned by Lite"
+
+
 def test_windows_installer_pins_managed_python() -> None:
     installer = (ROOT / "install.ps1").read_text(encoding="utf-8")
     assert "--no-python-downloads" not in installer
@@ -64,7 +127,7 @@ def test_windows_installer_pins_managed_python() -> None:
     assert "constraints/a0-runtime.txt" in installer
     assert "constraints/a0-build.txt" in installer
     assert '$PythonSpec = if ($env:A0_PYTHON_SPEC) { $env:A0_PYTHON_SPEC } else { "3.12" }' in installer
-    assert '$installArgs = @("tool", "install", "--force", "--python", $PythonSpec, "--managed-python", "--upgrade-package", "a0")' in installer
+    assert '$installArgs = @("tool", "install", "--reinstall", "--python", $PythonSpec, "--managed-python", "--upgrade-package", "a0")' in installer
     assert '"--constraints", $runtimeConstraints' in installer
     assert '"--build-constraints", $buildConstraints' in installer
     assert "Ensure-UvToolInstallBuildConstraints" in installer
@@ -209,7 +272,7 @@ def test_readme_documents_uv_managed_python_and_git_install() -> None:
     assert "managed CPython 3.12 tool environment" in compact
     assert "download the managed Python automatically" in compact
     assert "without requiring `git` to be installed" in readme
-    assert "`a0 update`" in readme
+    assert "`a0cli update`" in readme
     assert "resolves the latest published GitHub release at runtime" in compact
     assert "`A0_PACKAGE_SPEC`" in readme
     assert "`A0_PYTHON_SPEC`" in readme

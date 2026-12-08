@@ -1,31 +1,31 @@
 # Headless Mode
 
-`a0 headless` runs the Agent Zero connector over plain stdin/stdout instead of the Textual TUI. It still connects through `_a0_connector`, subscribes to a chat, streams connector events, publishes the local workspace tree, and handles host-side remote file and remote exec operations while it is running.
+`a0cli headless` runs the Agent Zero connector over plain stdin/stdout instead of the Textual TUI. It still connects through `_a0_connector`, subscribes to a chat, streams connector events, publishes the local workspace tree, and handles host-side remote file and remote exec operations while it is running.
 
 Use it for dumb terminals, SSH sessions, CI jobs, pipes, and automation that wants to drive Agent Zero over stdio.
 
 ## Quick Start
 
 ```bash
-a0 headless --host http://localhost:32080
+a0cli headless --host http://localhost:32080
 ```
 
 One-shot prompt from an argument:
 
 ```bash
-a0 headless --host http://localhost:32080 -p "what is 2+2"
+a0cli headless --host http://localhost:32080 -p "what is 2+2"
 ```
 
 One-shot prompt from stdin with machine-readable output:
 
 ```bash
-echo "what is 2+2" | a0 headless --host http://localhost:32080 --print --output jsonl
+echo "what is 2+2" | a0cli headless --host http://localhost:32080 --print --output jsonl
 ```
 
 Use `--workspace` to choose the local root exposed to remote file and exec operations:
 
 ```bash
-a0 headless --host http://localhost:32080 --workspace /home/eclypso/a0/a0-connector
+a0cli headless --host http://localhost:32080 --workspace /home/eclypso/a0/a0-connector
 ```
 
 ## Connection And Auth

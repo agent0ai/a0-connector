@@ -178,10 +178,18 @@ main() {
     resolve_constraints
 
     uv_bin_dir="$(uv tool dir --bin)"
+    tool_dir="$(uv tool dir)/a0"
     export PATH="$uv_bin_dir:$PATH"
 
+    # uv removes the previous release's recorded entry point during an upgrade.
+    if [ -f "$tool_dir/bin/a0" ] && { [ -e "$uv_bin_dir/a0" ] || [ -L "$uv_bin_dir/a0" ]; } &&
+        ! [ "$uv_bin_dir/a0" -ef "$tool_dir/bin/a0" ]; then
+        echo "Move $uv_bin_dir/a0 to another directory on PATH before upgrading. The old CLI installation still claims that path." >&2
+        exit 1
+    fi
+
     uv tool update-shell >/dev/null 2>&1 || true
-    set -- uv tool install --force --python "$PYTHON_SPEC" --managed-python --upgrade-package a0
+    set -- uv tool install --reinstall --python "$PYTHON_SPEC" --managed-python --upgrade-package a0
     if [ -n "$RUNTIME_CONSTRAINTS" ]; then
         set -- "$@" --constraints "$RUNTIME_CONSTRAINTS"
     fi
@@ -193,19 +201,23 @@ main() {
     fi
     "$@" "$PACKAGE_SPEC"
 
+    if ! have_cmd a0; then
+        "$tool_dir/bin/python" -Im agent_zero_cli.install_alias "$uv_bin_dir"
+    fi
+
     print_clipboard_dependency_hint
 
     cat <<EOF
 
-a0 is installed.
+A0 CLI is installed.
 
 Run:
-  a0
+  a0cli
 
 Managed Python:
   $PYTHON_SPEC
 
-If 'a0' is not available in your current shell yet, open a new terminal.
+If 'a0cli' is not available in your current shell yet, open a new terminal.
 uv installs tool executables in:
   $uv_bin_dir
 EOF

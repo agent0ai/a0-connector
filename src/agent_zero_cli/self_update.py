@@ -220,11 +220,11 @@ def format_update_available_message(result: UpdateCheckResult) -> str:
         return (
             f"a0 CLI update available: {result.latest_version} "
             f"(current checkout reports {result.current_version}). "
-            "Pull this checkout to update this runtime, or run `a0 update` for the standalone tool channel."
+            "Pull this checkout to update this runtime, or run `a0cli update` for the standalone tool channel."
         )
     return (
         f"a0 CLI update available: {result.latest_version} "
-        f"(installed {result.current_version}). Run `a0 update` after exiting to upgrade."
+        f"(installed {result.current_version}). Run `a0cli update` after exiting to upgrade."
     )
 
 
@@ -268,13 +268,13 @@ def run_self_update_handoff(
 
     uv_executable = shutil.which("uv")
     if uv_executable is None:
-        print("uv is required for `a0 update`. Install uv or rerun the existing installer.")
+        print("uv is required for `a0cli update`. Install uv or rerun the existing installer.")
         return 1
 
     try:
         target = resolve_update_target(env)
     except LatestReleaseError as exc:
-        print(f"Failed to resolve a locked a0 update target: {exc}")
+        print(f"Failed to resolve a locked a0cli update target: {exc}")
         print(
             "Set A0_PACKAGE_SPEC with A0_RUNTIME_CONSTRAINTS and "
             "A0_BUILD_CONSTRAINTS for a custom locked package source."
@@ -361,6 +361,7 @@ def _find_uv_managed_python(uv_executable: str, python_spec: str) -> str | None:
 def _build_updater_script() -> str:
     return dedent(
         """\
+        import filecmp
         import os
         from pathlib import Path
         import shutil
@@ -459,8 +460,26 @@ def _build_updater_script() -> str:
 
             uv_executable = shutil.which("uv")
             if uv_executable is None:
-                print("uv is required for `a0 update`. Install uv or rerun the existing installer.")
+                print("uv is required for `a0cli update`. Install uv or rerun the existing installer.")
                 return 1
+            try:
+                root = subprocess.check_output([uv_executable, "tool", "dir"], text=True).strip()
+                bin_dir = Path(subprocess.check_output([uv_executable, "tool", "dir", "--bin"], text=True).strip())
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"Could not locate uv tool directories: {exc}")
+                return 1
+            scripts = Path(root) / "a0" / ("Scripts" if os.name == "nt" else "bin")
+            legacy = scripts / ("a0.exe" if os.name == "nt" else "a0")
+            shorthand = bin_dir / legacy.name
+            if legacy.is_file() and (shorthand.exists() or shorthand.is_symlink()):
+                if os.name == "nt":
+                    owned = shorthand.is_file() and filecmp.cmp(legacy, shorthand, shallow=False)
+                else:
+                    owned = shorthand.is_file() and shorthand.samefile(legacy)
+                if not owned:
+                    print(f"Move {shorthand} to another directory on PATH before upgrading. "
+                          "The old CLI installation still claims that path.")
+                    return 1
             supports_build_constraints = _uv_tool_install_supports(
                 uv_executable,
                 "--build-constraints",
@@ -486,7 +505,7 @@ def _build_updater_script() -> str:
                     uv_executable,
                     "tool",
                     "install",
-                    "--force",
+                    "--reinstall",
                     "--python",
                     python_spec,
                     "--managed-python",
@@ -504,7 +523,7 @@ def _build_updater_script() -> str:
                             "--build-constraints; continuing with runtime constraints."
                         )
                 if not runtime_lock or not build_lock:
-                    print("Warning: running a0 update without dependency locks.")
+                    print("Warning: running a0cli update without dependency locks.")
                 command.append(package_spec)
 
                 try:
@@ -514,7 +533,14 @@ def _build_updater_script() -> str:
                     return 1
 
             if result.returncode == 0:
-                print("Update complete. Run a0.")
+                if not shutil.which("a0"):
+                    python = scripts / ("python.exe" if os.name == "nt" else "python")
+                    try:
+                        subprocess.run([python, "-Im", "agent_zero_cli.install_alias", bin_dir], check=True)
+                    except (OSError, subprocess.CalledProcessError) as exc:
+                        print(f"a0cli was installed, but could not register the shorthand: {exc}")
+                        return 1
+                print("Update complete. Run a0cli.")
             return result.returncode
 
 
@@ -569,7 +595,7 @@ def _format_local_checkout_notice(provenance: InstallProvenance) -> str:
     location = provenance.local_path or "this checkout"
     return (
         f"Notice: current a0 runtime comes from a local or editable checkout at {location}. "
-        "`a0 update` updates the standalone uv-managed tool channel and will not modify this checkout."
+        "`a0cli update` updates the standalone uv-managed tool channel and will not modify this checkout."
     )
 
 

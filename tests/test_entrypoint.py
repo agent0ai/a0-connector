@@ -96,7 +96,7 @@ def test_main_help_exits_without_launching_app(
 
     captured = capsys.readouterr()
     assert exc_info.value.code == 0
-    assert "usage: a0" in captured.out
+    assert "usage: a0cli " in captured.out
     assert "--host URL" in captured.out
     assert "--chat CONTEXT_ID" in captured.out
     assert "--chat-last" in captured.out

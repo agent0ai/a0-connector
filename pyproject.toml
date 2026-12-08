@@ -91,7 +91,7 @@ Repository = "https://github.com/agent0ai/a0-connector"
 Issues = "https://github.com/agent0ai/a0-connector/issues"
 
 [project.scripts]
-a0 = "agent_zero_cli.__main__:main"
+a0cli = "agent_zero_cli.__main__:main"
 
 [project.entry-points."a0.computer_use_backends"]
 wayland = "a0_computer_use_wayland.backend:WAYLAND_BACKEND_SPEC"

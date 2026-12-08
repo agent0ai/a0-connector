@@ -220,7 +220,7 @@ def test_format_update_available_message_mentions_local_checkout() -> None:
 
     assert "current checkout reports 1.10" in message
     assert "Pull this checkout" in message
-    assert "`a0 update`" in message
+    assert "`a0cli update`" in message
 
 
 def test_detect_install_provenance_flags_local_editable_checkout(
@@ -284,7 +284,7 @@ def test_run_self_update_handoff_reports_latest_release_resolution_failure(
 
         captured = capsys.readouterr()
         assert exit_code == 1
-        assert "Failed to resolve a locked a0 update target: offline" in captured.out
+        assert "Failed to resolve a locked a0cli update target: offline" in captured.out
         assert "custom locked package source" in captured.out
         assert popen_calls == []
         assert list(temp_dir.iterdir()) == []
@@ -363,10 +363,10 @@ def test_run_self_update_handoff_writes_script_and_spawns_updater(
         script_path = Path(argv[1])
         assert script_path.parent == temp_dir
         script_text = script_path.read_text(encoding="utf-8")
-        assert "agent_zero_cli" not in script_text
+        assert "import agent_zero_cli" not in script_text
         assert '"tool"' in script_text
         assert '"--python"' in script_text
-        assert '"--force"' in script_text
+        assert '"--reinstall"' in script_text
         assert "python_spec" in script_text
         assert '"--managed-python"' in script_text
         assert '"--upgrade-package"' in script_text
@@ -375,7 +375,7 @@ def test_run_self_update_handoff_writes_script_and_spawns_updater(
         assert "_uv_tool_install_supports" in script_text
         assert '"--upgrade"' not in script_text
         assert "package_spec" in script_text
-        assert "Update complete. Run a0." in script_text
+        assert "Update complete. Run a0cli." in script_text
 
 
 def test_build_updater_argv_uses_uv_run_when_managed_python_is_unavailable(
@@ -426,6 +426,7 @@ def test_build_updater_argv_uses_uv_run_when_managed_python_is_unavailable(
 def test_generated_updater_script_waits_then_runs_uv_on_success(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     namespace = _load_updater_namespace()
     kill_results = iter([None, None, ProcessLookupError()])
@@ -453,6 +454,7 @@ def test_generated_updater_script_waits_then_runs_uv_on_success(
     monkeypatch.setattr(namespace["time"], "sleep", lambda seconds: sleep_calls.append(seconds))
     monkeypatch.setattr(namespace["shutil"], "which", lambda name: "uv")
     monkeypatch.setattr(namespace["subprocess"], "run", fake_run)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: str(tmp_path))
 
     with _workspace_temp_dir() as temp_dir:
         runtime_constraints = temp_dir / "runtime.txt"
@@ -486,7 +488,7 @@ def test_generated_updater_script_waits_then_runs_uv_on_success(
                 "uv",
                 "tool",
                 "install",
-                "--force",
+                "--reinstall",
                 "--python",
                 "3.11",
                 "--managed-python",
@@ -503,12 +505,13 @@ def test_generated_updater_script_waits_then_runs_uv_on_success(
             False,
         )
     ]
-    assert captured.out.strip().endswith("Update complete. Run a0.")
+    assert captured.out.strip().endswith("Update complete. Run a0cli.")
 
 
 def test_generated_updater_script_skips_build_constraint_for_old_uv(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     namespace = _load_updater_namespace()
     run_calls: list[list[str]] = []
@@ -529,6 +532,7 @@ def test_generated_updater_script_skips_build_constraint_for_old_uv(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(namespace["subprocess"], "run", fake_run)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: str(tmp_path))
 
     with _workspace_temp_dir() as temp_dir:
         runtime_constraints = temp_dir / "runtime.txt"
@@ -557,6 +561,7 @@ def test_generated_updater_script_skips_build_constraint_for_old_uv(
 
 def test_generated_updater_script_propagates_uv_exit_code_and_ignores_cleanup_failure(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     script_source = self_update._build_updater_script()
 
@@ -574,6 +579,7 @@ def test_generated_updater_script_propagates_uv_exit_code_and_ignores_cleanup_fa
         return SimpleNamespace(returncode=7, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: str(tmp_path))
     monkeypatch.setattr(Path, "unlink", lambda self: (_ for _ in ()).throw(OSError("locked")))
     monkeypatch.setattr(
         sys,

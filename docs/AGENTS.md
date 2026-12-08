@@ -15,6 +15,7 @@
 - Documentation must reflect the current CLI, connector protocol, and builtin plugin model.
 - Plugin/backend docs must state that `_a0_connector` is builtin in Agent Zero Core and not vendored in this repo.
 - Use Linux command examples by default. Include macOS or Windows examples only where the documented workflow is platform-specific.
+- Use `a0cli` in connector command examples. The standalone installers reserve `a0` only when available.
 - Architecture docs own protocol descriptions, HTTP routes, WebSocket events, event bridge notes, and plugin/runtime boundaries.
 - TUI docs own Textual layout, UI development loop, and browser-preview guidance.
 

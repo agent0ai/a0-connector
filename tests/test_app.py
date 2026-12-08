@@ -1149,7 +1149,7 @@ async def test_cli_update_check_surfaces_available_release(
 
     message = (
         f"a0 CLI update available: 99.0 (installed {__version__}). "
-        "Run `a0 update` after exiting to upgrade."
+        "Run `a0cli update` after exiting to upgrade."
     )
     assert notices == [(message, False)]
     assert notifications == [
@@ -1200,7 +1200,7 @@ def test_connector_version_warning_flags_newer_core() -> None:
     )
 
     assert "Agent Zero v1.18 is newer than a0 CLI 1.12" in message
-    assert "a0 update" in message
+    assert "a0cli update" in message
 
 
 def test_connector_version_warning_ignores_equal_or_older_core() -> None:

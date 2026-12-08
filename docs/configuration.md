@@ -32,7 +32,7 @@ For example, add `AGENT_ZERO_REMOTE_TREE_MAX_LINES=1000` to `~/.agent-zero/.env`
 
 For `AGENT_ZERO_HOST`:
 
-1. `a0 --host URL`
+1. `a0cli --host URL`
 2. Process environment
 3. `~/.agent-zero/.env`
 4. Builtin default `http://localhost:5080`
@@ -41,24 +41,24 @@ For `AGENT_ZERO_HOST`:
 
 For the initial chat:
 
-1. `a0 --chat CONTEXT_ID`
+1. `a0cli --chat CONTEXT_ID`
 2. `AGENT_ZERO_DEFAULT_CONTEXT_ID` or `A0_DEFAULT_CHAT`
 3. The last remembered chat for the connected host
 4. A new chat
 
-`a0 --chat-last` skips any configured default chat and uses the last remembered chat for the host.
+`a0cli --chat-last` skips any configured default chat and uses the last remembered chat for the host.
 
 For frontend remote execution, the CLI no longer runtime-imports a local Agent Zero Core checkout. The backend sends execution settings in the WebSocket `connector_hello` payload, and the CLI keeps the platform-specific shell and TTY logic locally.
 
 ## Terminal completion notifications
 
-The TUI and `a0 headless` notify a capable terminal once when an active run returns to input-ready state. Kitty uses OSC 99, iTerm2 uses OSC 9, and other terminals receive OSC 777. Unsupported terminals ignore the sequence.
+The TUI and `a0cli headless` notify a capable terminal once when an active run returns to input-ready state. Kitty uses OSC 99, iTerm2 uses OSC 9, and other terminals receive OSC 777. Unsupported terminals ignore the sequence.
 
 Notifications are emitted only to a terminal: the TUI uses its terminal driver, and headless mode uses TTY stderr after final output has settled. Pipes and JSONL stdout remain unchanged. Inside tmux, enable `allow-passthrough` for the wrapped notification sequence to reach the outer terminal. Set `A0_TERMINAL_NOTIFY=0` to disable notifications.
 
 ## Terminal image rendering
 
-`A0_CLI_IMAGE_MODE=auto` is the normal user path. Before the Textual app starts, it combines reliable terminal capability advertisements, live protocol probes, and compatibility guards to select native TGP or Sixel. If neither complete rendering path is available, `auto` omits image entries and preserves the ordinary transcript. `tgp` and `sixel` also disable image rendering with one notice when their requested path is unavailable. `halfcell` explicitly forces the low-resolution renderer; `off` preserves the pre-image transcript and makes no image-loading attempt. `a0 headless` and `a0 gateway` remain text/JSONL-only regardless of this setting.
+`A0_CLI_IMAGE_MODE=auto` is the normal user path. Before the Textual app starts, it combines reliable terminal capability advertisements, live protocol probes, and compatibility guards to select native TGP or Sixel. If neither complete rendering path is available, `auto` omits image entries and preserves the ordinary transcript. `tgp` and `sixel` also disable image rendering with one notice when their requested path is unavailable. `halfcell` explicitly forces the low-resolution renderer; `off` preserves the pre-image transcript and makes no image-loading attempt. `a0cli headless` and `a0cli gateway` remain text/JSONL-only regardless of this setting.
 
 Selection follows terminal capability, not the command shell. Bash, Zsh, and PowerShell all render images only when their hosting terminal provides the complete native protocol.
 
@@ -97,8 +97,8 @@ Browser preview and SVG snapshots deliberately force half-cell rendering: xterm.
   - a bind mount targeting `/a0`
 - Wildcard Docker bindings such as `0.0.0.0`, `::`, or empty host bindings are shown as `http://localhost:<port>`.
 - If Docker discovery shows `localhost`, prefer keeping `AGENT_ZERO_HOST` on `localhost` too. Mixing `localhost` and `127.0.0.1` can trigger host and origin mismatches for the session login or WebSocket flow.
-- `a0 --no-auto-connect` keeps the picker open even when Docker finds exactly one local instance.
-- `a0 --no-docker-discovery` skips Docker inspection and opens manual URL entry immediately.
+- `a0cli --no-auto-connect` keeps the picker open even when Docker finds exactly one local instance.
+- `a0cli --no-docker-discovery` skips Docker inspection and opens manual URL entry immediately.
 
 ## Persisted files
 

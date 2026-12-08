@@ -4,7 +4,7 @@
 
 - Define the project-wide DOX contract for `a0-connector`.
 - Keep every source file, durable document, workflow, and artifact understandable from this root `AGENTS.md` plus the nearest child `AGENTS.md`.
-- Preserve the connector's two-part product shape: the `a0` Textual CLI in this repo, and the builtin `_a0_connector` Agent Zero Core plugin outside this repo.
+- Preserve the connector's two-part product shape: the `a0cli` Textual CLI in this repo, and the builtin `_a0_connector` Agent Zero Core plugin outside this repo.
 
 ## Ownership
 
@@ -30,13 +30,13 @@
 
 - Tech stack: Python 3.11+, Textual 8+, `httpx`, `aiohttp`, `python-socketio` / Engine.IO.
 - Windows installer bootstrapping downloads the uv installer to a unique temporary `.ps1` file and runs it with PowerShell `-File` and `RemoteSigned`, checking the exit code and cleaning up afterward. Do not use inline download-and-execute pipelines or `ExecutionPolicy Bypass` in this path.
-- Run the TUI with `a0` or `./.venv/bin/python -m agent_zero_cli`.
-- Launcher direct-connect path is `a0 --host <local-url> --no-docker-discovery --connect`; `--host` selects the target URL, `--no-docker-discovery` skips Docker discovery, and `--connect` connects immediately instead of opening the host picker.
-- Run the plain stdin/stdout connector with `a0 headless`; use `a0 headless --print` for one-shot pipe-friendly runs.
-- On Windows, `a0 gateway` and `a0 headless` explicitly use UTF-8 stdin, stdout, and stderr so their machine protocols do not inherit the ANSI code page from Launcher-owned pipes. Interactive TUI stream handling is unchanged.
-- Launcher-owned A0 Tag requests use the capability-silent `a0 headless --launcher-tag --new-chat --output jsonl --print` path with an explicit agent profile and optional existing `/a0/usr/uploads/` attachment references. The prompt remains on stdin, the tagged client advertises no host tools of its own, and its final replace/action marker becomes one normalized `tag_result` JSONL record before `complete`.
+- The package exports `a0cli`. The installers claim the optional `a0` shorthand only when free. Run the TUI with `a0cli` or `./.venv/bin/python -m agent_zero_cli`.
+- Launcher direct-connect path is `a0cli --host <local-url> --no-docker-discovery --connect`; `--host` selects the target URL, `--no-docker-discovery` skips Docker discovery, and `--connect` connects immediately instead of opening the host picker.
+- Run the plain stdin/stdout connector with `a0cli headless`; use `a0cli headless --print` for one-shot pipe-friendly runs.
+- On Windows, `a0cli gateway` and `a0cli headless` explicitly use UTF-8 stdin, stdout, and stderr so their machine protocols do not inherit the ANSI code page from Launcher-owned pipes. Interactive TUI stream handling is unchanged.
+- Launcher-owned A0 Tag requests use the capability-silent `a0cli headless --launcher-tag --new-chat --output jsonl --print` path with an explicit agent profile and optional existing `/a0/usr/uploads/` attachment references. The prompt remains on stdin, the tagged client advertises no host tools of its own, and its final replace/action marker becomes one normalized `tag_result` JSONL record before `complete`.
 - Active TUI and headless terminal sessions emit one ready-for-input notification per completed run by default. `A0_TERMINAL_NOTIFY=0` disables it; headless writes notification bytes only to terminal stderr so stdout stays pipe-safe.
-- Run the Launcher-owned tools-only connector with `a0 gateway`. It is a Textual-free, newline-delimited JSON stdin/stdout contract and must not create, select, or subscribe to a chat.
+- Run the Launcher-owned tools-only connector with `a0cli gateway`. It is a Textual-free, newline-delimited JSON stdin/stdout contract and must not create, select, or subscribe to a chat.
 - Interactive transcript images use `A0_CLI_IMAGE_MODE=auto|tgp|sixel|halfcell|off`. Automatic selection combines reliable terminal capability advertisements, live protocol probes, and compatibility exclusions to select TGP or Sixel; without a complete native protocol it preserves the pre-image transcript and performs no image loading. This is terminal-capability based regardless of whether the shell is Bash, Zsh, or PowerShell. A false-positive native probe must fail locally without falling back to pixelated half-cell output. Images open in their expanded complete-aspect view and may be collapsed with click, Enter, or Space. Only explicit `halfcell`, browser preview, and SVG snapshot paths use a real half-cell widget without native protocol probes; pytest's ordinary TUI path remains library-free. Preview output is layout evidence and does not establish native TGP/Sixel acceptance. Keep automated CLI, Core deployment, and capable-terminal visual evidence as separate surfaces.
 - Gateway release 2.6 adds `computer_use_setup_v1`: correlated setup commands, staged macOS Accessibility then Screen Recording approval, and fresh-helper polling bounded to 120 seconds so the initiating agent tool call can resume.
 - Supported Wayland, macOS, and Windows gateways may also advertise `a0_tag_v1`. Its correlated profile, capture, apply, and release commands reuse the authenticated gateway client and existing Computer Use grant. A backend may return a verified, bounded active-window PNG; the gateway gives each such upload a unique name and never returns base64 through Launcher JSONL. The current Wayland helper reports text/accessibility-only context because GNOME does not expose trustworthy native-window screen bounds to AT-SPI callers. Release and failed capture stop the private tag session, including its Wayland portal resources, while the outbound gateway lease remains connected.

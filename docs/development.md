@@ -41,7 +41,7 @@ py -3.11 -m venv .venv
 . .\.venv\Scripts\Activate.ps1
 pip install -e .
 $env:AGENT_ZERO_HOST = "http://localhost:50001"
-a0
+a0cli
 ```
 
 Linux / Wayland:
@@ -50,13 +50,13 @@ Linux / Wayland:
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
 export AGENT_ZERO_HOST=http://localhost:50001
-a0
+a0cli
 ```
 
 One-off host overrides can also be passed directly:
 
 ```bash
-a0 --host http://localhost:50001
+a0cli --host http://localhost:50001
 ```
 
 macOS:
@@ -65,18 +65,18 @@ macOS:
 uv venv --python 3.11 .venv && source .venv/bin/activate
 pip install -e .
 export AGENT_ZERO_HOST=http://localhost:50001
-a0
+a0cli
 ```
 
 When you are developing against a Docker-detected local Agent Zero instance, prefer `localhost` over `127.0.0.1` so the saved host matches the discovered host exactly.
 
-For connection-flow testing, `a0 --no-auto-connect` keeps the picker open when a single Docker instance is detected, and `a0 --no-docker-discovery` opens the manual URL path without inspecting Docker.
+For connection-flow testing, `a0cli --no-auto-connect` keeps the picker open when a single Docker instance is detected, and `a0cli --no-docker-discovery` opens the manual URL path without inspecting Docker.
 
 The published `a0` wheel embeds the Wayland, macOS, and Windows remote computer-use backend modules. Environment markers install only the third-party runtime libraries relevant to the current platform. Linux remote host control uses the Wayland portal backend; X11/Xpra automation is maintained in Agent Zero Core's internal Docker Desktop tooling instead of the A0 CLI host connector.
 
 The sibling `packages/a0-computer-use-*` manifests remain useful for isolated backend package development, but end-user installs should use the root `a0` package.
 
-The CLI requires Python 3.11 or later. The standalone installers and `a0 update` provision CPython 3.12 through `uv` by default. The updater resolves the latest published GitHub release at runtime and installs with that release's runtime and build constraints.
+The CLI requires Python 3.11 or later. The standalone installers and `a0cli update` provision CPython 3.12 through `uv` by default. The updater resolves the latest published GitHub release at runtime and installs with that release's runtime and build constraints.
 
 Runtime dependencies are locked as release artifacts:
 

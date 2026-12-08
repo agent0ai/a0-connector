@@ -8,7 +8,7 @@ Terminal connector for [Agent Zero](https://github.com/frdel/agent-zero). It pai
 
 | Component | Location | Purpose |
 |-----------|----------|---------|
-| CLI (`a0`) | `src/agent_zero_cli/` | Textual UI, headless stdio mode, and session-aware transport client |
+| CLI (`a0cli`) | `src/agent_zero_cli/` | Textual UI, headless stdio mode, and session-aware transport client |
 | Plugin (`_a0_connector`) | Agent Zero Core `plugins/_a0_connector` | Builtin plugin that exposes the connector HTTP + Socket.IO surface |
 
 The CLI requires an Agent Zero build that includes the builtin `_a0_connector` plugin.
@@ -32,8 +32,12 @@ irm https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.ps1 | i
 ### 3. Run
 
 ```bash
-a0
+a0cli
 ```
+
+The installers also register `a0` when the name is free. If Agent Zero Lite already provides `a0`, it keeps the shorthand. Use `a0cli` in scripts and Launcher configurations that need the connector specifically. Direct wheel and editable installs provide `a0cli` only.
+
+When upgrading from a release that provided only `a0`, rerun the installer to keep the shorthand if it is available. If you uninstall with `uv tool uninstall a0`, also remove the installer-created shorthand from `uv tool dir --bin` if it belongs to the CLI.
 
 Clipboard image paste works natively on macOS and Windows. Linux needs one small system clipboard helper: install `wl-clipboard` on Wayland or `xclip` on X11 (for Ubuntu, `sudo apt install wl-clipboard` or `sudo apt install xclip`).
 
@@ -62,16 +66,16 @@ Set `A0_PYTHON_SPEC` if you need to override that interpreter request. If you se
 Run the Agent Client Protocol (ACP) stdio server with:
 
 ```bash
-a0 acp
+a0cli acp
 ```
 
 ACP clients that support terminal authentication receive a `Sign in to Agent
 Zero` method. When a protected host answers a session request with
-`auth_required`, the client runs `a0 acp --login`, which signs in to the
+`auth_required`, the client runs `a0cli acp --login`, which signs in to the
 configured host and exits before the client starts its normal ACP session:
 
 ```bash
-a0 acp --login
+a0cli acp --login
 ```
 
 The login command accepts ephemeral `A0_USERNAME` and `A0_PASSWORD` values or
@@ -85,15 +89,15 @@ connector; Agent Zero sees only the server names.
 
 ## Update
 
-If you installed `a0` with the standard `uv tool` flow, update it in place with:
+If you installed the CLI with the standard `uv tool` flow, update it in place with:
 
 ```bash
-a0 update
+a0cli update
 ```
 
-By default `a0 update` resolves the latest published GitHub release at runtime, downloads that release's runtime and build constraints, and installs it into the managed CPython 3.12 tool runtime used by the installer. The updater upgrades A0 itself while keeping dependencies pinned to the tested release set. For advanced cases you can override the interpreter request with `A0_PYTHON_SPEC`, or provide `A0_PACKAGE_SPEC` together with `A0_RUNTIME_CONSTRAINTS` and `A0_BUILD_CONSTRAINTS`.
+By default `a0cli update` resolves the latest published GitHub release at runtime, downloads that release's runtime and build constraints, and installs it into the managed CPython 3.12 tool runtime used by the installer. The updater upgrades A0 itself while keeping dependencies pinned to the tested release set. For advanced cases you can override the interpreter request with `A0_PYTHON_SPEC`, or provide `A0_PACKAGE_SPEC` together with `A0_RUNTIME_CONSTRAINTS` and `A0_BUILD_CONSTRAINTS`.
 
-`a0 update` requires `uv` to be available on your `PATH`.
+`a0cli update` requires `uv` to be available on your `PATH`.
 
 ## Agent Zero Core
 
@@ -107,7 +111,7 @@ This repo does not contain a vendored plugin copy. For Core development, edit th
 ## Connect
 
 ```bash
-a0
+a0cli
 ```
 
 On every launch the CLI opens the host picker first. It checks Docker for local Agent Zero containers, lists any detected WebUI endpoints as friendly URLs such as `http://localhost:50001`, and lets you connect explicitly with Enter or the `Connect` button.
@@ -124,29 +128,29 @@ If you want to prefill a host, export it before starting the CLI:
 
 ```bash
 export AGENT_ZERO_HOST=http://localhost:50001
-a0
+a0cli
 ```
 
 Or pass it directly for a one-off launch:
 
 ```bash
-a0 --host http://localhost:5080
+a0cli --host http://localhost:5080
 ```
 
-Use `a0 --no-auto-connect` to keep the picker open even when Docker finds exactly one local instance. Use `a0 --no-docker-discovery` to skip Docker inspection and open manual URL entry immediately, which is useful for remote hosts, HTTPS tunnels such as Cloudflare, or machines without Docker.
+Use `a0cli --no-auto-connect` to keep the picker open even when Docker finds exactly one local instance. Use `a0cli --no-docker-discovery` to skip Docker inspection and open manual URL entry immediately, which is useful for remote hosts, HTTPS tunnels such as Cloudflare, or machines without Docker.
 
 You can optionally remember the chosen host from inside the app. Protected sessions may persist browser-style session cookies for that host so future CLI runs can reconnect; the CLI never stores usernames, passwords, or connector tokens.
 
 ## Headless mode
 
-Use `a0 headless` when you need the connector without the full-screen Textual interface. It streams events over stdout and keeps remote file, remote exec, and workspace-tree publishing active for the subscribed chat.
+Use `a0cli headless` when you need the connector without the full-screen Textual interface. It streams events over stdout and keeps remote file, remote exec, and workspace-tree publishing active for the subscribed chat.
 
 ```bash
-a0 headless --host http://localhost:32080
-echo "what is 2+2" | a0 headless --host http://localhost:32080 --print --output jsonl
+a0cli headless --host http://localhost:32080
+echo "what is 2+2" | a0cli headless --host http://localhost:32080 --print --output jsonl
 ```
 
-Headless host resolution uses `--host`, then saved/env config, then Docker single-instance discovery. Protected instances reuse a persisted web session, `A0_USERNAME`/`A0_PASSWORD`, or TTY prompts; non-TTY auth failures exit with code `2`. Headless and `a0 gateway` remain text/JSONL-only: they neither import terminal-image rendering nor emit terminal image-protocol bytes. See [Headless mode](https://github.com/agent0ai/a0-connector/blob/main/docs/headless.md).
+Headless host resolution uses `--host`, then saved/env config, then Docker single-instance discovery. Protected instances reuse a persisted web session, `A0_USERNAME`/`A0_PASSWORD`, or TTY prompts; non-TTY auth failures exit with code `2`. Headless and `a0cli gateway` remain text/JSONL-only: they neither import terminal-image rendering nor emit terminal image-protocol bytes. See [Headless mode](https://github.com/agent0ai/a0-connector/blob/main/docs/headless.md).
 
 Active TUI and headless terminal sessions send one ready-for-input notification after each completed run. Set `A0_TERMINAL_NOTIFY=0` to disable it; headless notification bytes use terminal stderr and never contaminate stdout.
 
@@ -266,10 +270,10 @@ Enabling Host Browser grants the agent Chrome DevTools Protocol commands and eve
 ## Troubleshooting
 
 - `404` on `/api/plugins/_a0_connector/v1/capabilities`: the running Agent Zero build does not include the builtin `_a0_connector` plugin, or the local Core checkout/runtime copy is out of sync.
-- Browser UI works but `a0` does not: the core web UI can run without the connector plugin; the CLI cannot.
+- Browser UI works but `a0cli` does not: the core web UI can run without the connector plugin; the CLI cannot.
 - WebSocket connection rejected: ensure proxies forward both `/socket.io` and `/api/plugins/` unchanged, and that `AGENT_ZERO_HOST` exactly matches the real host seen by Agent Zero. If Docker discovery shows `localhost`, prefer `localhost` over `127.0.0.1`.
-- `a0 update` says `uv` is required: Install `uv` or rerun the existing installer.
-- `a0` prints `No pyvenv.cfg file`: the uv tool environment is incomplete, often after an interrupted Windows self-update from an older release. Close any still-open A0 CLI terminal windows, then rerun the installer; the installer rebuilds the tool environment with `uv tool install --force`.
+- `a0cli update` says `uv` is required: Install `uv` or rerun the existing installer.
+- `a0cli` prints `No pyvenv.cfg file`: the uv tool environment is incomplete, often after an interrupted Windows self-update from an older release. Close any still-open A0 CLI terminal windows, then rerun the installer; the installer rebuilds the tool environment with `uv tool install --reinstall`.
 - `A0_PACKAGE_SPEC requires A0_RUNTIME_CONSTRAINTS and A0_BUILD_CONSTRAINTS`: custom package updates must provide matching lock files, or explicitly set `A0_ALLOW_UNPINNED_UPDATE=1` for a development-only unlocked install.
 
 ## Docs
