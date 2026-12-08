@@ -296,7 +296,7 @@ def handle_file_op(app: AgentZeroCLI, data: dict[str, Any]) -> dict[str, Any]:
 
 
 async def handle_exec_op(app: AgentZeroCLI, data: dict[str, Any]) -> dict[str, Any]:
-    return await app._python_tty.handle_exec_op(data)
+    return await app._python_tty.handle_exec_op(data, app.client.exec_output_listener(data))
 
 
 async def handle_computer_use_op(app: AgentZeroCLI, data: dict[str, Any]) -> dict[str, Any]:

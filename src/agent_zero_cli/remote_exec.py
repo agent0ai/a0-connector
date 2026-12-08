@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +39,8 @@ _TIMEOUT_KEYS = (
     "dialog_timeout",
 )
 _SUPPORTED_RUNTIMES = ("terminal", "python", "nodejs", "output", "reset")
+EXEC_STREAM_MAX_CHARS = 16_000
+_output_listener: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("output_listener", default=None)
 
 _DEFAULT_CODE_EXEC_TIMEOUTS = {
     "first_output_timeout": 30,
@@ -585,7 +589,13 @@ class RemoteExecManager:
             except Exception:
                 continue
 
-    async def handle_exec_op(self, data: dict[str, Any]) -> dict[str, Any]:
+    async def handle_exec_op(
+        self,
+        data: dict[str, Any],
+        on_output: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Run one operation; ``on_output`` receives the output so far while it runs."""
+        _output_listener.set(on_output)
         op_id = str(data.get("op_id", "")).strip()
 
         if not self.enabled:
@@ -904,6 +914,9 @@ class RemoteExecManager:
             if partial:
                 got_output = True
                 last_output_time = now
+                if listener := _output_listener.get():
+                    with contextlib.suppress(Exception):
+                        await listener(output[-EXEC_STREAM_MAX_CHARS:])
 
             if state.shell.command_completed or self._detect_prompt(output, self._exec_config.prompt_patterns):
                 state.running = False

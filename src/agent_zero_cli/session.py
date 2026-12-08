@@ -775,7 +775,7 @@ class ConnectorSession:
             if not (self.remote_exec.enabled and self.remote_exec.allow_writes):
                 return {"op_id": data.get("op_id", ""), "ok": False, "error": "Host process relay is disabled."}
             return await self.processes.handle(data)
-        return await self.remote_exec.handle_exec_op(data)
+        return await self.remote_exec.handle_exec_op(data, self.client.exec_output_listener(data))
 
     async def _handle_computer_use_op(self, data: dict[str, Any]) -> dict[str, Any]:
         if not self._scope_available("computer_use"):

@@ -16,7 +16,7 @@ import posixpath
 import tempfile
 import time
 import uuid
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Awaitable, Callable, Iterator, Mapping
 from urllib.parse import unquote, urlparse
 
 import aiohttp
@@ -55,6 +55,7 @@ _EVENT_FILE_OP = "connector_file_op"
 _EVENT_FILE_OP_RESULT = "connector_file_op_result"
 _EVENT_EXEC_OP = "connector_exec_op"
 _EVENT_EXEC_OP_RESULT = "connector_exec_op_result"
+_EVENT_EXEC_OP_OUTPUT = "connector_exec_op_output"
 _EVENT_COMPUTER_USE_OP = "connector_computer_use_op"
 _EVENT_COMPUTER_USE_OP_RESULT = "connector_computer_use_op_result"
 _EVENT_BROWSER_OP = "connector_browser_op"
@@ -1454,6 +1455,17 @@ class A0Client:
             "ok": False,
             "error": "Invalid file_op handler result",
         }
+
+    def exec_output_listener(self, data: dict[str, Any]) -> Callable[[str], Awaitable[None]] | None:
+        """Return an emitter of partial output for an exec op whose sender asked to stream it."""
+        if not data.get("stream"):
+            return None
+
+        async def emit(output: str) -> None:
+            payload = {"op_id": data.get("op_id"), "output": output}
+            await self.sio.emit(_EVENT_EXEC_OP_OUTPUT, payload, namespace=WS_NAMESPACE)
+
+        return emit
 
     async def _handle_exec_op(self, data: dict[str, Any]) -> dict[str, Any]:
         callback = self.on_exec_op

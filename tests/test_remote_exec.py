@@ -231,6 +231,24 @@ async def test_remote_exec_uses_connector_local_runtime_without_core_checkout(
     await manager.close()
 
 
+async def test_remote_exec_streams_output_to_the_listener(
+    tmp_path: Path,
+    created_shells: list[FakeShellSession],
+) -> None:
+    manager = _manager(tmp_path)
+    seen: list[str] = []
+
+    async def listener(output: str) -> None:
+        seen.append(output)
+
+    request = {"op_id": "exec-stream", "runtime": "terminal", "session": 0, "code": "ansi"}
+    result = await manager.handle_exec_op(request, listener)
+
+    assert seen == ["hello"] == [result["result"]["output"]]
+
+    await manager.close()
+
+
 async def test_remote_exec_strips_osc_terminal_sequences(
     tmp_path: Path,
     created_shells: list[FakeShellSession],
