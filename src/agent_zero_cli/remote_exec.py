@@ -40,7 +40,7 @@ _TIMEOUT_KEYS = (
 )
 _SUPPORTED_RUNTIMES = ("terminal", "python", "nodejs", "output", "reset")
 EXEC_STREAM_MAX_CHARS = 16_000
-_output_listener: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar("output_listener", default=None)
+_output_listener: ContextVar[Callable[[str, bool], Awaitable[None]] | None] = ContextVar("output_listener", default=None)
 
 _DEFAULT_CODE_EXEC_TIMEOUTS = {
     "first_output_timeout": 30,
@@ -592,9 +592,9 @@ class RemoteExecManager:
     async def handle_exec_op(
         self,
         data: dict[str, Any],
-        on_output: Callable[[str], Awaitable[None]] | None = None,
+        on_output: Callable[[str, bool], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Run one operation; ``on_output`` receives the output so far while it runs."""
+        """Run one operation; ``on_output(text, append)`` receives new output while it runs."""
         _output_listener.set(on_output)
         op_id = str(data.get("op_id", "")).strip()
 
@@ -897,7 +897,7 @@ class RemoteExecManager:
         start_time = time.monotonic()
         last_output_time = start_time
         got_output = False
-        output = ""
+        output = streamed = ""
 
         while True:
             await asyncio.sleep(self.poll_interval)
@@ -915,8 +915,11 @@ class RemoteExecManager:
                 got_output = True
                 last_output_time = now
                 if listener := _output_listener.get():
+                    # Send what was added; a terminal that rewrote earlier text gets its tail resent.
+                    grew = output.startswith(streamed)
                     with contextlib.suppress(Exception):
-                        await listener(output[-EXEC_STREAM_MAX_CHARS:])
+                        await listener(output[len(streamed):] if grew else output[-EXEC_STREAM_MAX_CHARS:], grew)
+                    streamed = output
 
             if state.shell.command_completed or self._detect_prompt(output, self._exec_config.prompt_patterns):
                 state.running = False

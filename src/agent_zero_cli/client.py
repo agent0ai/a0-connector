@@ -1456,13 +1456,13 @@ class A0Client:
             "error": "Invalid file_op handler result",
         }
 
-    def exec_output_listener(self, data: dict[str, Any]) -> Callable[[str], Awaitable[None]] | None:
-        """Return an emitter of partial output for an exec op whose sender asked to stream it."""
+    def exec_output_listener(self, data: dict[str, Any]) -> Callable[[str, bool], Awaitable[None]] | None:
+        """Return an emitter of new output for an exec op whose sender asked to stream it."""
         if not data.get("stream"):
             return None
 
-        async def emit(output: str) -> None:
-            payload = {"op_id": data.get("op_id"), "output": output}
+        async def emit(output: str, append: bool) -> None:
+            payload = {"op_id": data.get("op_id"), "output": output, "append": append}
             await self.sio.emit(_EVENT_EXEC_OP_OUTPUT, payload, namespace=WS_NAMESPACE)
 
         return emit
