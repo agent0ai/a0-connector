@@ -11,7 +11,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "a0"
-version = "2.16"
+version = "2.17"
 description = "Terminal chat interface for Agent Zero"
 readme = "README.md"
 license = { file = "LICENSE" }
