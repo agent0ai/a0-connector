@@ -762,7 +762,7 @@ class ConnectorSession:
                 "error": "Launcher host code execution is paused.",
                 "code": "HOST_EXEC_DISABLED",
             }
-        return await self.remote_exec.handle_exec_op(data)
+        return await self.remote_exec.handle_exec_op(data, self.client.exec_output_listener(data))
 
     async def _handle_computer_use_op(self, data: dict[str, Any]) -> dict[str, Any]:
         if not self._scope_available("computer_use"):
