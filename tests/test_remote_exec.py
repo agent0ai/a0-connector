@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,9 @@ pytestmark = pytest.mark.anyio
 
 
 class FakeShellSession:
+    awaiting_marker = False
+    exit_code = None
+
     def __init__(self, *, cwd: str | None = None) -> None:
         self.cwd = cwd
         self.commands: list[str] = []
@@ -47,6 +52,7 @@ class FakeShellSession:
             return
 
         if command == "large":
+            self.exit_code = 9
             self._full_output = "prefix\n" + "x" * (remote_exec.EXEC_OUTPUT_MAX_BYTES + 4096)
             self._partial_output = self._full_output
             self.command_completed = True
@@ -117,6 +123,89 @@ def created_shells(monkeypatch: pytest.MonkeyPatch) -> list[FakeShellSession]:
 
 def _manager(tmp_path: Path, *, enabled: bool = True) -> RemoteExecManager:
     return RemoteExecManager(cwd=str(tmp_path), enabled=enabled, poll_interval=0.01)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+async def test_exit_status_is_per_command_and_survives_shell_exit(tmp_path: Path) -> None:
+    manager = _manager(tmp_path)
+    try:
+        for runtime, code, status in (
+            ("terminal", "echo 'unfinished", 2),
+            ("terminal", "false", 1),
+            ("terminal", "printf 'user@host:/tmp$'", 0),
+            ("python", "raise SystemExit(23)", 23),
+            ("terminal", "exit 17", 17),
+            ("terminal", "true", 0),
+        ):
+            reply = await manager.handle_exec_op({"runtime": runtime, "code": code})
+            assert reply["ok"] and reply["result"]["exit_code"] == status
+            assert not reply["result"]["running"]
+            if code.startswith("printf"):
+                assert reply["result"]["output"] == "user@host:/tmp$"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+async def test_prompt_like_output_stays_busy_and_poll_returns_late_status(tmp_path: Path) -> None:
+    manager = _manager(tmp_path)
+    manager.set_exec_config({"prompt_patterns": [r"fake\$"], "dialog_patterns": [r"fake\$"]})
+    try:
+        await manager.execute_terminal(session=0, command="false")
+        started = await manager.handle_exec_op({
+            "runtime": "terminal", "code": "printf 'fake$'; read answer; exit 42",
+            "timeouts": {"dialog_timeout": 0},
+        })
+        assert started["result"]["running"] and "exit_code" not in started["result"]
+        busy = await manager.execute_terminal(session=0, command="echo unexpected")
+        assert busy["running"] and "exit_code" not in busy
+        shell = manager._sessions[("", 0)].shell
+        await shell.send_input("yes")
+        await asyncio.wait_for(shell.process.wait(), 5)
+        result = await manager.collect_output(session=0)
+        assert result["exit_code"] == 42 and result["output"] == "fake$"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+async def test_ctrl_c_interrupts_host_and_allows_next_command(tmp_path: Path) -> None:
+    manager = _manager(tmp_path)
+    try:
+        started = await manager.handle_exec_op({
+            "runtime": "terminal", "code": "echo started; sleep 30; echo unreachable",
+            "timeouts": {"between_output_timeout": 0},
+        })
+        assert started["result"]["running"]
+        reply = await asyncio.wait_for(manager.execute_terminal(
+            session=0, command="\x03", allow_running=True,
+        ), 5)
+        assert reply["exit_code"] == 130 and "unreachable" not in reply["output"]
+        assert (await manager.execute_terminal(session=0, command="echo ready"))["output"] == "ready"
+    finally:
+        await manager.close()
+
+
+async def test_reader_handles_split_unicode_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    shell = LocalShellSession()
+    pattern, wrapped = shell._wrap_command("true")
+    shell._marker_pattern = pattern
+    marker = re.search(r"__A0_DONE__[0-9a-f]+__", wrapped)[0]
+    stream = asyncio.StreamReader()
+    monkeypatch.setattr(remote_exec.locale, "getpreferredencoding", lambda _: "utf-8")
+
+    shell.process = SimpleNamespace(stdout=stream)
+    reader = asyncio.create_task(shell._reader_loop())
+    stream.feed_data(b"price \xe2")
+    assert (await shell.read_output(timeout=1))[0] == "price "
+    stream.feed_data(b"\x82\xac\n" + marker.encode() + b":1")
+    assert (await shell.read_output(timeout=1))[0] == "price €"
+    assert not shell.command_completed
+    stream.feed_data(b"27\n")
+    stream.feed_eof()
+    await reader
+    assert shell.command_completed and shell.exit_code == 127
+    assert (await shell.read_output())[0] == "price €"
 
 
 async def test_chat_sessions_isolate_commands_input_output_and_reset(
@@ -249,6 +338,18 @@ async def test_remote_exec_streams_output_to_the_listener(
     await manager.close()
 
 
+async def test_stream_listener_can_finish_after_the_shell(tmp_path: Path, created_shells) -> None:
+    manager = _manager(tmp_path)
+
+    async def listener(output: str, append: bool) -> None:
+        if output == "Continue?":
+            await created_shells[0].send_input("done")
+
+    result = await manager.handle_exec_op({"runtime": "terminal", "code": "ask"}, listener)
+    assert result["result"]["output"] == "input:done"
+    await manager.close()
+
+
 async def test_remote_exec_strips_osc_terminal_sequences(
     tmp_path: Path,
     created_shells: list[FakeShellSession],
@@ -289,6 +390,7 @@ async def test_remote_exec_spills_oversized_output_and_returns_bounded_tail(
     assert result["ok"] is True
     output = result["result"]["output"]
     output_path = Path(result["result"]["output_file"])
+    assert result["result"]["exit_code"] == 9
     full_output = created_shells[0]._full_output
     assert len(output.encode("utf-8")) <= remote_exec.EXEC_OUTPUT_MAX_BYTES
     assert output.startswith("[Output truncated to the final bytes. Full output: ")
@@ -471,6 +573,7 @@ async def test_terminal_input_reaches_real_process_without_shell_bookkeeping(tmp
         assert started["result"]["output"] == "Continue?"
         answered = await manager.handle_exec_op({"runtime": "terminal", "code": reply, "allow_running": True})
         assert answered["ok"] and not answered["result"]["running"]
+        assert answered["result"]["exit_code"] == 0
         assert answered["result"]["output"] == f"REPLY={reply!r}"
         next_command = await manager.handle_exec_op({"runtime": "terminal", "code": "pwd"})
         assert next_command["ok"] and next_command["result"]["output"] == str(workdir)

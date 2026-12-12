@@ -478,6 +478,8 @@ def _install_fake_helpers(
         "helpers.subagents",
         "helpers.skills",
         "helpers.files",
+        "helpers.strings",
+        "helpers.parallel_tools",
         "helpers.projects",
         "helpers.runtime",
         "api.agent_profile_set",
@@ -487,6 +489,8 @@ def _install_fake_helpers(
         sys.modules[module_name] = types.ModuleType(module_name)
 
     files_mod = sys.modules["helpers.files"]
+    sys.modules["helpers.strings"].bounded_terminal_output = lambda text: text
+    sys.modules["helpers.parallel_tools"].PARALLEL_WORKER_PARENT_CONTEXT_KEY = "_parallel_parent_context_id"
     sys.modules["helpers.settings"].get_settings = lambda: {}
     fake_base_dir = Path(tempfile.gettempdir()) / "a0-connector-plugin-tests"
     files_mod.get_abs_path = lambda *parts: str(fake_base_dir.joinpath(*map(str, parts)))
