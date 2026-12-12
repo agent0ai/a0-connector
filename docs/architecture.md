@@ -82,6 +82,7 @@ All events are `connector_`-prefixed to avoid collisions on the shared `/ws` nam
 | `connector_file_op_result` | Return result of a local file operation; large results may be sent as JSON/base64 chunks |
 | `connector_remote_tree_update` | Publish frontend workspace tree snapshots |
 | `connector_exec_op_result` | Return result of a shell-backed frontend execution operation |
+| `connector_exec_op_output` | Stream terminal output when the request sets `stream: true` |
 | `connector_computer_use_op_result` | Return result of a frontend computer-use operation |
 | `connector_browser_op_result` | Return result of a host-browser operation |
 
@@ -99,7 +100,7 @@ All events are `connector_`-prefixed to avoid collisions on the shared `/ws` nam
 | `connector_computer_use_op` | Request a frontend computer-use operation |
 | `connector_browser_op` | Request a host-browser operation |
 
-`connector_hello` is also the canonical permission metadata refresh. The CLI sends current `remote_files`, `remote_exec`, `computer_use`, and `host_browser` metadata on connect and whenever gated permissions change. When a chat is active, the payload includes `context_id`; the backend re-associates that SID with the context before the next prompt is built so gated stubs such as `code_execution_remote` and host-backed Browser routing are exposed for the correct chat.
+`connector_hello` also refreshes permission metadata. The CLI sends current `remote_files`, `remote_exec`, `computer_use`, and `host_browser` metadata on connect and whenever gated permissions change. When a chat is active, the payload includes `context_id`. The backend associates that SID with the context before building the next prompt so host execution and browser routing are available to the correct chat.
 
 Both public `capabilities` and `connector_hello` include `agent_zero_version`. The CLI compares that value with its own package version and surfaces a warning when the connected Agent Zero Core is newer than the installed CLI.
 
@@ -241,7 +242,9 @@ Structured freshness failure codes may be returned in remote patch flows:
 
 ## Remote execution operations
 
-The `code_execution_remote` tool emits `connector_exec_op` to the subscribed CLI client, which runs a persistent local shell session and returns `connector_exec_op_result`.
+With `destination=host`, Core's `code_execution_tool` sends `connector_exec_op` to the subscribed CLI client. The client runs a persistent shell per chat and session and returns `connector_exec_op_result`.
+
+The envelope's `ok` indicates whether the CLI handled the operation. When `result.running` is false, an optional integer `result.exit_code` reports the command status, including zero. A nonzero status still allows `ok: true`. Running commands omit the status until completion, which a later `output` request can observe. Older clients may omit it entirely. Shell completion markers stay private even when output streams in chunks.
 
 Supported runtimes:
 - `terminal`
@@ -249,7 +252,10 @@ Supported runtimes:
 - `nodejs`
 - `output`
 - `reset`
-- `input`
+
+Core sends host input as `terminal` with `allow_running: true`. The client writes to a running process or executes a command if the session is idle.
+
+On POSIX, a single Ctrl+C character sent to a running session signals its process group. This can stop the shell and other processes in that group. If the shell exits on SIGINT, the result reports 130 and the next command starts a fresh shell in the configured workspace.
 
 `terminal`, `python`, and `nodejs` payloads may include `reset: true`. The CLI must terminate the existing session process tree before running the replacement command, so stuck child processes cannot keep the session or CLI shutdown path blocked.
 
@@ -259,7 +265,7 @@ Execution payloads may include a `timeouts` object with the same keys used by Ag
 - `max_exec_timeout`
 - `dialog_timeout`
 
-The backend selects `code_exec_timeouts` for `terminal`, `python`, `nodejs`, and `input`, and `output_timeouts` for `output`. The CLI merges operation-level timeouts over its latest `connector_hello.exec_config` values before monitoring the local shell.
+The backend selects `code_exec_timeouts` for `terminal`, `python` and `nodejs`, and `output_timeouts` for `output`. The CLI merges operation-level timeouts over its latest `connector_hello.exec_config` values before monitoring the local shell.
 
 `connector_hello` includes `exec_config` with:
 - `code_exec_timeouts`

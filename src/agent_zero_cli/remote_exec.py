@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import contextlib
 import hashlib
 import locale
@@ -104,6 +105,7 @@ _RESET_MESSAGE = "Terminal session has been reset."
 _PYTHON_CODE_ENV = "A0_PY_CODE"
 _NODE_CODE_ENV = "A0_NODE_CODE"
 _MARKER_PREFIX = "__A0_DONE__"
+_MARKER_WINDOW = len(_MARKER_PREFIX) + 32 + len("\r\n__:-2147483648\r\n")
 EXEC_OUTPUT_MAX_BYTES = 256 * 1024
 
 
@@ -263,6 +265,7 @@ class LocalShellSession:
         self._last_reported_len = 0
         self._marker_pattern: re.Pattern[str] | None = None
         self._command_completed = False
+        self.exit_code: int | None = None
         self._closed = False
         self._process_group_id: int | None = None
 
@@ -273,6 +276,10 @@ class LocalShellSession:
     @property
     def command_completed(self) -> bool:
         return self._command_completed
+
+    @property
+    def awaiting_marker(self) -> bool:
+        return self._marker_pattern is not None
 
     async def connect(self) -> None:
         if self.is_alive:
@@ -333,6 +340,7 @@ class LocalShellSession:
             self._last_reported_len = 0
             self._marker_pattern = marker_pattern
             self._command_completed = False
+            self.exit_code = None
             self._output_event.clear()
 
         self.process.stdin.write(wrapped.encode("utf-8"))
@@ -341,6 +349,11 @@ class LocalShellSession:
     async def send_input(self, text: str) -> None:
         if not self.is_alive or self.process is None or self.process.stdin is None:
             raise RuntimeError("Terminal session is not connected")
+
+        # Pipes have no terminal driver to turn Ctrl+C into a signal.
+        if text == "\x03" and self._process_group_id is not None:
+            os.killpg(self._process_group_id, signal.SIGINT)
+            return
 
         payload = text
         if not payload.endswith("\n"):
@@ -480,17 +493,18 @@ class LocalShellSession:
 
     def _wrap_command(self, command: str) -> tuple[re.Pattern[str], str]:
         marker = f"{_MARKER_PREFIX}{uuid.uuid4().hex}__"
-        marker_pattern = re.compile(rf"(?:\r?\n|^){re.escape(marker)}:(-?\d+)\r?\n?")
+        # A read may end between digits of a multi-digit exit code.
+        marker_pattern = re.compile(rf"(?:\r?\n|^){re.escape(marker)}:(-?\d+)\r?\n")
         body = command.rstrip("\n")
 
         if os.name == "nt":
             encoded_body = base64.b64encode(body.encode("utf-8")).decode("ascii")
             wrapped = (
                 f"$__a0Body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_body}')); "
-                "$__a0Exit = 0; "
+                "$__a0Exit = 0; $global:LASTEXITCODE = $null; "
                 "try { "
-                "Invoke-Expression $__a0Body; "
-                "$__a0Exit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 } "
+                "Invoke-Expression $__a0Body; $__a0Success = $?; "
+                "$__a0Exit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif (!$__a0Success) { 1 } else { 0 } "
                 "} catch { "
                 "Write-Error $_; "
                 "$__a0Exit = 1 "
@@ -502,7 +516,7 @@ class LocalShellSession:
 
         # Parse the entire group before execution so child stdin cannot consume bookkeeping.
         wrapped = (
-            f"{{\n{body}\n"
+            f"{{\neval {shlex.quote(body)}\n"
             "__a0_exit=$?\n"
             f"printf '\\n{marker}:%s\\n' \"$__a0_exit\"\n"
             "}\n"
@@ -513,17 +527,24 @@ class LocalShellSession:
         if self.process is None or self.process.stdout is None:
             return
 
+        process = self.process
         encoding = locale.getpreferredencoding(False) or "utf-8"
+        decode = codecs.getincrementaldecoder(encoding)("replace").decode
         try:
             while True:
-                chunk = await self.process.stdout.read(4096)
+                chunk = await process.stdout.read(4096)
+                text = decode(chunk, final=not chunk)
+                if text:
+                    await self._append_output(text)
                 if not chunk:
+                    if self.awaiting_marker:
+                        status = await process.wait()
+                        self.exit_code = 128 - status if status < 0 and os.name != "nt" else status
                     break
-                text = chunk.decode(encoding, errors="replace")
-                await self._append_output(text)
         finally:
             async with self._state_lock:
                 if self._marker_pattern is not None:
+                    self._marker_pattern = None
                     self._command_completed = True
                 self._output_event.set()
 
@@ -532,14 +553,21 @@ class LocalShellSession:
             self._raw_output += text
             marker_pattern = self._marker_pattern
             if marker_pattern is not None:
-                match = marker_pattern.search(self._raw_output)
+                offset = max(0, len(self._raw_output) - len(text) - _MARKER_WINDOW)
+                match = marker_pattern.search(self._raw_output, offset)
                 if match:
+                    self.exit_code = int(match[1])
                     self._display_output = self._raw_output[: match.start()]
                     self._raw_output = self._display_output
                     self._marker_pattern = None
                     self._command_completed = True
                 else:
                     self._display_output = self._raw_output
+                    # Keep partial bookkeeping out of streamed output.
+                    start = self._raw_output.rfind("\n", -_MARKER_WINDOW) + 1
+                    tail = self._raw_output[start:] if start else ""
+                    if tail and (_MARKER_PREFIX.startswith(tail) or tail.startswith(_MARKER_PREFIX)):
+                        self._display_output = self._raw_output[:start]
             else:
                 self._display_output = self._raw_output
             self._output_event.set()
@@ -870,7 +898,7 @@ class RemoteExecManager:
         full_output, _ = await state.shell.read_output(timeout=1, reset_full_output=False)
         output = self._normalize_output(full_output)
 
-        if state.shell.command_completed or self._detect_prompt(output, self._exec_config.prompt_patterns):
+        if self._completed(state.shell, output):
             state.running = False
             return None
 
@@ -892,7 +920,10 @@ class RemoteExecManager:
         timeouts: dict[str, int],
         reset_full_output: bool,
     ) -> dict[str, Any]:
-        state = await self._ensure_session(session, context_id=context_id)
+        # A shell can exit between a timeout and the next output poll.
+        state = self._sessions.get((context_id, session))
+        if state is None:
+            state = await self._ensure_session(session, context_id=context_id)
 
         start_time = time.monotonic()
         last_output_time = start_time
@@ -910,6 +941,8 @@ class RemoteExecManager:
 
             output = self._normalize_output(full_output)
             partial = self._normalize_output(partial_output or "")
+            # The reader can finish with more text while the listener awaits I/O.
+            completed = self._completed(state.shell, output)
 
             if partial:
                 got_output = True
@@ -921,14 +954,18 @@ class RemoteExecManager:
                         await listener(output[len(streamed):] if grew else output[-EXEC_STREAM_MAX_CHARS:], grew)
                     streamed = output
 
-            if state.shell.command_completed or self._detect_prompt(output, self._exec_config.prompt_patterns):
+            if completed:
                 state.running = False
-                completed_output = self._trim_prompt(output, self._exec_config.prompt_patterns)
-                return {
+                result = {
                     "message": f"Session {session} completed.",
-                    "output": completed_output,
+                    "output": output,
                     "running": False,
                 }
+                if state.shell.exit_code is not None:
+                    result["exit_code"] = state.shell.exit_code
+                else:
+                    result["output"] = self._trim_prompt(output, self._exec_config.prompt_patterns)
+                return result
 
             if now - start_time > timeouts["max_exec_timeout"]:
                 state.running = True
@@ -973,6 +1010,11 @@ class RemoteExecManager:
         cleaned = _clean_terminal_output(output)
         cleaned = _HEX_ESCAPE_RE.sub("", cleaned)
         return cleaned.strip()
+
+    def _completed(self, shell: LocalShellSession, output: str) -> bool:
+        return shell.command_completed or (
+            not shell.awaiting_marker and self._detect_prompt(output, self._exec_config.prompt_patterns)
+        )
 
     def _detect_prompt(
         self,
